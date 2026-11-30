@@ -72,6 +72,22 @@ test("Codex uses an explicit model, a fresh read-only session and no rules bypas
   assert.throws(() => codexArguments({ model: "fixed", prompt: "Review", disableSkills: true }), /not supported/);
 });
 
+test("structured authoring pins reasoning and requires the exact brief invocation", () => {
+  const args = codexArguments({ model: "fixed", reasoningEffort: "medium", outputSchema: "/tmp/schema.json", prompt: "Author" });
+  assert.ok(args.includes("read-only"));
+  assert.ok(args.includes('model_reasoning_effort="medium"'));
+  assert.ok(args.includes('approval_policy="never"'));
+  assert.equal(args[args.indexOf("--output-schema") + 1], "/tmp/schema.json");
+  assert.throws(() => codexArguments({ model: "fixed", reasoningEffort: "invalid" }), /reasoning effort/);
+  const expectedBriefCommand = "/tmp/fixture/qamap qa brief --no-report --base main --head HEAD";
+  const summarize = command => summarizeCodexRun(transcript({
+    type: "item.completed", item: { type: "command_execution", command, exit_code: 0, aggregated_output: "QAMap brief: main...HEAD\n" },
+  }, answer, receipt(validUsage)), { requireQamapBrief: true, expectedBriefCommand });
+  assert.equal(summarize(`/bin/bash -lc '${expectedBriefCommand}'`).completed, true);
+  assert.equal(summarize(`echo "${expectedBriefCommand}"`).completed, false);
+  assert.equal(summarize(`${expectedBriefCommand}; printf test`).completed, false);
+});
+
 test("summaries keep hosts separate and do not turn unknown request counts into zero", () => {
   const record = { case: "public-fixture", arm: "qamap", host: "codex", status: "completed", totalTokens: 110,
     uncachedInputTokens: 20, requests: null, score: { recall: 1, qaRecall: null, falseDefinite: 0, uncertaintyRetained: null } };

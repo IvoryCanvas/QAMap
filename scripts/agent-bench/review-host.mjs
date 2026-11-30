@@ -192,7 +192,8 @@ export function toolArguments(disableSkills = false) {
   return ["--allowedTools", ...allowed, "--disallowedTools", ...disallowed];
 }
 
-export function runHost({ cwd, home, pathPrefix, prompt, model, transcript, timeoutMs, disableSkills, maxTurns = 60, host = "claude" }) {
+export function runHost({ cwd, home, pathPrefix, prompt, model, transcript, timeoutMs, disableSkills, maxTurns = 60,
+  host = "claude", outputSchema, reasoningEffort, maxOutputBytes = Infinity }) {
   if (!["claude", "codex"].includes(host)) throw new Error("Unknown review host");
   const env = { ...process.env, GIT_CONFIG_GLOBAL: path.join(home, ".gitconfig"), GIT_CONFIG_NOSYSTEM: "1" };
   // Codex reuses its own existing CLI authentication; never copy auth files.
@@ -204,23 +205,41 @@ export function runHost({ cwd, home, pathPrefix, prompt, model, transcript, time
   }
   for (const key of hostEnvironment) delete env[key];
   if (pathPrefix) env.PATH = `${pathPrefix}${path.delimiter}${process.env.PATH}`;
-  const args = host === "codex" ? codexArguments({ prompt, model, disableSkills }) : ["-p", prompt, "--output-format", "stream-json", "--verbose", ...(model ? ["--model", model] : []), "--no-session-persistence",
+  const args = host === "codex" ? codexArguments({ prompt, model, disableSkills, outputSchema, reasoningEffort }) : ["-p", prompt, "--output-format", "stream-json", "--verbose", ...(model ? ["--model", model] : []), "--no-session-persistence",
     "--strict-mcp-config", "--max-turns", String(maxTurns), ...toolArguments(disableSkills)];
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const started = Date.now();
     // An empty stdin pipe keeps print mode from reading anything but the prompt.
-    const child = spawn(host, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+    const detached = Number.isFinite(maxOutputBytes) && process.platform !== "win32";
+    const child = spawn(host, args, { cwd, env, detached, stdio: ["pipe", "pipe", "pipe"] });
     child.stdin.end();
     const out = [], err = [];
-    child.stdout.on("data", (chunk) => out.push(chunk));
-    child.stderr.on("data", (chunk) => err.push(chunk));
-    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+    let bytes = 0, stopReason = null;
+    const stop = (reason) => {
+      if (stopReason) return;
+      stopReason = reason;
+      if (detached && child.pid) {
+        try { process.kill(-child.pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") child.kill("SIGKILL"); }
+      } else child.kill("SIGKILL");
+    };
+    const collect = (chunks, chunk) => {
+      if (stopReason) return;
+      const remaining = maxOutputBytes - bytes;
+      chunks.push(chunk.subarray(0, remaining));
+      bytes += chunk.length;
+      if (bytes > maxOutputBytes) stop("output-limit");
+    };
+    child.stdout.on("data", (chunk) => collect(out, chunk));
+    child.stderr.on("data", (chunk) => collect(err, chunk));
+    const timer = setTimeout(() => stop("timeout"), timeoutMs);
     child.on("error", error => err.push(Buffer.from(`${host} unavailable: ${error.code ?? "spawn-error"}`)));
     child.on("close", async (code) => {
       clearTimeout(timer);
       const stdout = Buffer.concat(out).toString();
-      await fs.writeFile(transcript, stdout);
-      resolve({ code, stdout, stderr: Buffer.concat(err).toString().slice(-2000), wallMs: Date.now() - started });
+      try {
+        await fs.writeFile(transcript, stdout);
+        resolve({ code, stdout, stderr: Buffer.concat(err).toString().slice(-2000), wallMs: Date.now() - started, stopReason });
+      } catch (error) { reject(error); }
     });
   });
 }
