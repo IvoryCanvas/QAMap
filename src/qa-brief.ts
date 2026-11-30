@@ -10,9 +10,11 @@ import { bindBriefSource, comparedBaseLines } from "./qa-brief-syntax.js";
 import { stateCacheSignals } from "./qa-brief-state.js";
 import { collectBriefBindings, type BriefBindings, type BriefTestBody } from "./qa-brief-bindings.js";
 import { isJavaScriptTestFileName } from "./test-file-paths.js";
-import { controlFlowQuestions, type ReviewQuestionDraft } from "./qa-review-questions.js";
+import { controlFlowQuestions, type GuardBoundary, type ReviewQuestionDraft } from "./qa-review-questions.js";
+import { boundaryAssertions, forwardedBoundaryCall } from "./qa-review-assertions.js";
 
 const execFileAsync = promisify(execFile);
+const maxReviewQuestions = 3;
 
 // One bounded text response for a calling agent: the change, the code that
 // exercises it, and QAMap's QA focus. Preserve evidence within the byte budget;
@@ -162,6 +164,16 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
       }
     }
   }
+  // Resolve evidence only for questions that can appear in the brief.
+  const fileQuestions = new Map<string, { file: string; question: ReviewQuestionDraft }>();
+  for (const file of files) for (const question of file.questions ?? []) {
+    fileQuestions.set(JSON.stringify(question.key), { file: file.path, question });
+  }
+  for (const { file, question } of [...fileQuestions.values()].slice(0, maxReviewQuestions)) {
+    const boundary = question.boundary;
+    const usage = boundary && usages.get(file)?.find(item => item.symbol === boundary.symbol);
+    if (boundary && usage) question.assertionNext = await guardAssertionNext(boundary, usage, reader, graph);
+  }
   await collectPythonCommentTests(top, headSha, files, reader);
   const changed = new Map(files.map((file) => [file.path, new Set(changedLines(file).added)]));
 
@@ -179,15 +191,20 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
     ...boundQaFocus(renderQaFocus(result, level), focusBudget),
     ...renderChangedTestContracts(result, shownTests, focusBudget),
   ];
-  const assemble = (body: RenderedChanges, level: Level, questionLimit = 0): string => [...header,
+  const assemble = (body: RenderedChanges, level: Level, questionLimit = 0, assertions = true): string => [...header,
     ...(body.omitted.length || body.partial.size ? ["Not everything fits: the files under Not fully shown need their diff read before concluding.", ""] : []),
-    ...body.lines, ...focus(level, body.shownTests), ...tail(body.omitted, body.partial, questionLimit)].join("\n") + "\n";
+    ...body.lines, ...focus(level, body.shownTests), ...tail(body.omitted, body.partial, questionLimit, assertions)].join("\n") + "\n";
+  const hasGuardAssertions = files.some(file => file.questions?.some(item => item.assertionNext));
   for (const level of levels) {
     const body = renderChanges(files, usages, level, Number.POSITIVE_INFINITY, changed);
     // Exhaust optional question detail before shrinking any existing diff or references.
-    for (const questionLimit of [3, 2, 1, 0]) {
+    for (let questionLimit = maxReviewQuestions; questionLimit >= 0; questionLimit--) {
       const text = assemble(body, level, questionLimit);
       if (Buffer.byteLength(text) <= maxBytes) return text;
+      if (hasGuardAssertions && questionLimit) {
+        const compact = assemble(body, level, questionLimit, false);
+        if (Buffer.byteLength(compact) <= maxBytes) return compact;
+      }
     }
   }
   // Keep the highest-priority files complete and name the rest with their change signals.
@@ -1255,7 +1272,7 @@ function parseBindings(lines: string[]): Binding[] {
 type Verdict = "match" | "unknown" | "mismatch";
 interface BindingSite { verdict: Verdict; owner?: string; call?: boolean }
 async function bindingSites(graph: ModuleGraph, file: string, name: string, targets: Set<string>, hitText: string,
-  hitLine?: number, targetName = name): Promise<BindingSite[]> {
+  hitLine?: number, targetName = name, start?: number): Promise<BindingSite[]> {
   if (/\.[cm]?[jt]sx?$/.test(file)) {
     if (!targets.has(file)) {
       const known = await Promise.all([...targets].map(async target => {
@@ -1268,6 +1285,7 @@ async function bindingSites(graph: ModuleGraph, file: string, name: string, targ
     const parsed = await graph.syntax(file);
     if (!parsed) return [{ verdict: "unknown" }];
     const references = parsed.references.filter(reference => (hitLine === undefined || reference.line === hitLine)
+      && (start === undefined || reference.start === start)
       && (reference.name === name || reference.member === name));
     if (!references.length) return [{ verdict: parsed.structure.gaps.some(gap => /parse-error|metadata-limit/.test(gap.kind)) ? "unknown" : "mismatch" }];
     return Promise.all(references.map(async reference => {
@@ -1885,6 +1903,46 @@ function testUse(file: string, lines: string[], hitLine: number, name?: string, 
     lines: [...picked].sort(([a], [b]) => a - b).map(([line, text]) => ({ line, text })) };
 }
 
+async function guardAssertionNext(boundary: GuardBoundary, usage: SymbolUsage, read: Reader, graph: ModuleGraph): Promise<string | undefined> {
+  const isCallTo = async (file: string, name: string, line: number, start: number, targetFile: string, targetName: string): Promise<boolean> =>
+    (await bindingSites(graph, file, name, new Set([targetFile]), "", line, targetName, start))
+      .some(site => site.verdict === "match" && site.call);
+  const assertionFor = async (tests: TestUse[], targetFile: string, targetName: string): Promise<string | undefined> => {
+    const files = new Map<string, Set<number>>();
+    for (const test of tests.slice(0, 12)) {
+      if (!files.has(test.file)) files.set(test.file, new Set());
+      for (const line of test.lines) files.get(test.file)!.add(line.line);
+    }
+    for (const [file, sites] of files) {
+      const syntax = await graph.syntax(file);
+      const lines = syntax && await read(file);
+      if (!lines) continue;
+      for (const evidence of boundaryAssertions(file, lines, sites, boundary)) {
+        const module = syntax.references.find(reference => reference.start === evidence.assertStart
+          && (reference.imported?.imported === "default" || reference.imported?.imported === "*"))?.imported?.module;
+        if (module !== "node:assert/strict" && (evidence.strictImportRequired || module !== "node:assert")) continue;
+        if (await isCallTo(file, evidence.callee, evidence.line, evidence.start, targetFile, targetName)) {
+          const citation = `${file}:${evidence.assertLine} ${evidence.text}`;
+          if (Buffer.byteLength(safeText(citation)) <= 220) return citation;
+        }
+      }
+    }
+    return undefined;
+  };
+  const direct = await assertionFor(usage.tests, usage.file, usage.symbol);
+  let callerTest: string | undefined;
+  for (const caller of usage.callers.filter(caller => caller.owner && caller.tests.length).slice(0, 12)) {
+    const lines = await read(caller.file);
+    const call = lines && forwardedBoundaryCall(caller.file, lines, caller.owner!, caller.line, boundary);
+    if (!call || !await isCallTo(caller.file, call.name, caller.line, call.start, usage.file, usage.symbol)) continue;
+    callerTest = await assertionFor(caller.tests, caller.file, caller.owner!);
+    if (callerTest) break;
+  }
+  if (!direct && !callerTest) return undefined;
+  return ["Check the equality boundary against existing assertions.",
+    direct && `Direct test ${direct}.`, callerTest && `Caller test ${callerTest}.`, "Tests remain not-run."].filter(Boolean).join(" ");
+}
+
 function stripStrings(text: string): string {
   return text.replace(/(['"`])(?:\\.|(?!\1).)*\1/g, "\"\"");
 }
@@ -2278,14 +2336,15 @@ function renderChangedTestContracts(result: QaDraftResult, shownTests: Set<strin
   return section([...kept, note(pending.length - kept.length)]);
 }
 
-interface ReviewQuestion { id: string; observation: string; question: string; next: string }
+interface ReviewQuestion { id: string; observation: string; question: string; next: string; assertionNext?: string }
 
 function collectReviewQuestions(result: QaDraftResult, files: DiffFile[], usages: Map<string, SymbolUsage[]>, blocks: Map<string, RepositoryIndexBlock>, prefix: string): ReviewQuestion[] {
   const questions = new Map<string, ReviewQuestion>();
   const add = (key: string[], detail: Omit<ReviewQuestion, "id">): void => {
     const identity = JSON.stringify(key);
     questions.set(identity, { id: `Q-${createHash("sha256").update(identity).digest("hex").slice(0, 12)}`,
-      observation: safeText(detail.observation), question: safeText(detail.question), next: safeText(detail.next) });
+      observation: safeText(detail.observation), question: safeText(detail.question), next: safeText(detail.next),
+      assertionNext: detail.assertionNext && safeText(detail.assertionNext) });
   };
   for (const file of files) for (const item of file.questions ?? []) add(item.key, item);
   const indexMatchesChange = !result.repositoryImpact?.boundaries.some(boundary => boundary.reason === "repository-snapshot-mismatch");
@@ -2314,7 +2373,7 @@ function collectReviewQuestions(result: QaDraftResult, files: DiffFile[], usages
   return [...questions.values()];
 }
 
-function renderReviewQuestions(questions: ReviewQuestion[], limit: number): string[] {
+function renderReviewQuestions(questions: ReviewQuestion[], limit: number, assertions: boolean): string[] {
   if (!questions.length) return [];
   const lines = ["== Open review questions (static evidence; not confirmed defects) =="];
   const omitted = (count: number): string => `- ${count} open review question(s) omitted by byte budget; see Unknowns and references.`;
@@ -2327,10 +2386,21 @@ function renderReviewQuestions(questions: ReviewQuestion[], limit: number): stri
     shown++;
   }
   if (shown < questions.length) lines.push(omitted(questions.length - shown));
+  if (assertions) {
+    let bytes = Buffer.byteLength([...lines, ""].join("\n"));
+    for (let index = 0; index < shown; index++) {
+      const evidence = questions[index].assertionNext;
+      if (!evidence) continue;
+      const line = 3 + 3 * index;
+      const updated = `  Next: ${evidence}`;
+      const delta = Buffer.byteLength(updated) - Buffer.byteLength(lines[line]);
+      if (bytes + delta <= 1_600) { lines[line] = updated; bytes += delta; }
+    }
+  }
   return [...lines, ""];
 }
 
-function briefTail(result: QaDraftResult, files: DiffFile[], usages: Map<string, SymbolUsage[]>, range: string[], blocks: Map<string, RepositoryIndexBlock>, prefix: string, historyIssue?: string): (omitted: string[], partial?: Map<string, Hidden>, questions?: number) => string[] {
+function briefTail(result: QaDraftResult, files: DiffFile[], usages: Map<string, SymbolUsage[]>, range: string[], blocks: Map<string, RepositoryIndexBlock>, prefix: string, historyIssue?: string): (omitted: string[], partial?: Map<string, Hidden>, questions?: number, assertions?: boolean) => string[] {
   const questions = collectReviewQuestions(result, files, usages, blocks, prefix);
   const unknown: string[] = historyIssue ? [`- ${historyIssue}`] : [];
   if (result.repositoryImpact?.boundaries.some(boundary => boundary.reason === "repository-snapshot-mismatch")) {
@@ -2358,7 +2428,7 @@ function briefTail(result: QaDraftResult, files: DiffFile[], usages: Map<string,
   const kinds = new Map(files.map((file) => [file.path, file.kind]));
   const untracked = new Set(files.filter(file => file.status.startsWith("A?")).map(file => file.path));
   const order: Record<FileKind, number> = { source: 0, test: 1, config: 2, docs: 3, generated: 4, binary: 5 };
-  return (omitted, partial = new Map(), questionLimit = 0) => {
+  return (omitted, partial = new Map(), questionLimit = 0, assertions = true) => {
     // Every file the brief does not show in full is named with the command that shows it:
     // a file read at head cannot show removed lines.
     const entries = [...omitted.map((file) => ({ file, text: `${safeText(file)}: diff and references not shown` })),
@@ -2371,7 +2441,7 @@ function briefTail(result: QaDraftResult, files: DiffFile[], usages: Map<string,
     const command = `git diff ${range[0]} -- ${sources.length && sources.length <= 8 ? sources.map((file) => `'${file.replace(/'/g, "'\\''")}'`).join(" ") : "<file>"}`;
     const untrackedFile = missingUntracked.length === 1 ? `'${missingUntracked[0].file.replace(/'/g, "'\\''")}'` : "<untracked-file>";
     return [
-      ...renderReviewQuestions(questions, questionLimit),
+      ...renderReviewQuestions(questions, questionLimit, assertions),
       ...(unknown.length ? ["== Unknowns ==", ...unknown, ""] : []),
       ...(entries.length ? ["== Not fully shown (removed lines appear only in the diff) ==", ...listed.map((entry) => `- ${entry.text}`),
         ...(entries.length > listed.length ? [`- ${entries.length - listed.length} more files: ${summarizeFiles(entries.slice(listed.length).map((entry) => entry.file))}`] : []),

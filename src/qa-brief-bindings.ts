@@ -6,6 +6,7 @@ export interface BriefReferenceBinding {
   name: string;
   member?: string;
   line: number;
+  start: number;
   owner?: string;
   call: boolean;
   declaration?: { name: string; line: number; start: number; topLevel: boolean; callable: boolean };
@@ -139,7 +140,7 @@ export function collectBriefBindings(file: string, lines: string[]): BriefBindin
         const callExpression = expression.parent;
         const call = (ts.isCallExpression(callExpression) || ts.isNewExpression(callExpression)) && callExpression.expression === expression;
         const topLevel = declaration && moduleDeclarations.has(declaration);
-        references.push({ name: node.text, line: lineOf(node), owner: ownerOf(node), call, ...(member ? { member } : {}), ...(imported ? { imported } : {}),
+        references.push({ name: node.text, line: lineOf(node), start: node.getStart(source), owner: ownerOf(node), call, ...(member ? { member } : {}), ...(imported ? { imported } : {}),
           ...(declaration && !imported ? { declaration: { name: node.text, line: lineOf(declaration), start: declaration.getStart(source), topLevel: !!topLevel,
             callable: ts.isFunctionDeclaration(declaration) || ts.isClassDeclaration(declaration) || ts.isVariableDeclaration(declaration) && !!declaration.initializer
               && (ts.isArrowFunction(declaration.initializer) || ts.isFunctionExpression(declaration.initializer)) } } : {}) });
