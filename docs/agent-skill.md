@@ -30,6 +30,16 @@ the user naming it. If no preference is recorded, the default gated command
 returns an offer without analyzing the repository. An explicit QAMap request
 or one-time consent lets the skill run without the gate for that review.
 
+## Ask For Test Code
+
+With the portable skill, "Use QAMap to review this PR and add regression tests"
+asks the agent to review the evidence and write focused tests using the
+repository's existing framework. Add "run the focused tests" to authorize
+execution too. The agent reports the changed test files and the command and
+result for any run. A review-only request ends after the findings and suggested
+checks. The native Claude directory plugin handles review only. Use a separate
+workflow for tests or edits with that plugin.
+
 ## One-Command Setup
 
 The fastest way to make a repository agent-ready is:
