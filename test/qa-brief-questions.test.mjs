@@ -99,6 +99,73 @@ test("an observed guard change gets a concrete policy question even when a test 
   assert.doesNotMatch(questions(output), /No test references collected/);
 });
 
+const retryFile = "src/retry-delay.ts";
+const retrySource = "export function getRetryDelay(attempt: number, delays: number[]) {\n  if (attempt >= delays.length) return null;\n  return delays[attempt];\n}\n";
+const retryHead = { [retryFile]: retrySource.replace(">=", ">") };
+const retryCaller = "import { getRetryDelay } from './retry-delay.ts';\nexport function makeRetryPlan(attempt: number, delays: number[]) {\n  const delay = getRetryDelay(attempt, delays);\n  return { status: delay === null ? 'complete' : 'deferred' };\n}\n";
+const retryTest = (name, text) => [
+  "import test from 'node:test';",
+  "import assert from 'node:assert/strict';",
+  `import { ${name} } from '../src/${name === "getRetryDelay" ? "retry-delay" : "retry-plan"}.ts';`,
+  "test('documents the attempt limit', () => {",
+  ...text,
+  "});",
+  "",
+].join("\n");
+
+test("a changed length boundary cites the direct assertion and the caller that forwards its inputs", async t => {
+  const { result, output } = await repository(t, {
+    [retryFile]: retrySource, "src/retry-plan.ts": retryCaller,
+    "test/retry-delay.test.ts": retryTest("getRetryDelay", [
+      "  assert.equal(getRetryDelay(1, [25, 50]), 50);",
+      "  assert.equal(getRetryDelay(2, [25, 50]), null);",
+    ]),
+    "test/retry-plan.test.ts": retryTest("makeRetryPlan", [
+      '  assert.deepEqual(makeRetryPlan(2, [25, 50]), { status: "complete" });',
+    ]),
+  }, retryHead);
+  const section = questions(output);
+  assert.match(section, /Direct test test\/retry-delay\.test\.ts:6 assert\.equal\(getRetryDelay\(2, \[25, 50\]\), null\)/);
+  assert.match(section, /Caller test test\/retry-plan\.test\.ts:5 assert\.deepEqual\(makeRetryPlan\(2, \[25, 50\]\), \{ status: "complete" \}\)/);
+  assert.doesNotMatch(section, /getRetryDelay\(1,/);
+  assert.match(section, /Tests remain not-run\./);
+  assert.equal(result.execution.status, "not-run");
+});
+
+test("length assertions must invoke the bound declaration and the caller must forward the input", async t => {
+  const { output } = await repository(t, {
+    [retryFile]: retrySource,
+    "src/retry-plan.ts": retryCaller.replace("getRetryDelay(attempt, delays)", "getRetryDelay(attempt + 1, delays)"),
+    "test/retry-delay.test.ts": retryTest("getRetryDelay", [
+      "  assert.equal(getRetryDelay(1, [25, 50]), 50);",
+      // A correctly bound call and a shadowed assertion on the same line.
+      "  getRetryDelay(2, [25, 50]); { const getRetryDelay = () => null; assert.equal(getRetryDelay(2, [25, 50]), null); }",
+    ]),
+    "test/retry-plan.test.ts": retryTest("makeRetryPlan", [
+      '  assert.deepEqual(makeRetryPlan(2, [25, 50]), { status: "complete" });',
+    ]),
+  }, retryHead);
+  const section = questions(output);
+  assert.match(section, /Find the reviewed policy for these inputs/);
+  assert.doesNotMatch(section, /Direct test|Caller test/);
+});
+
+for (const [description, caller] of [
+  ["a body declaration replaces an argument", retryCaller.replace("  return {", "  function attempt() {}\n  return {")],
+  ["the caller discards the result", retryCaller.replace("delay === null ? 'complete' : 'deferred'", "'complete'")],
+]) {
+  test(`a caller assertion is omitted when ${description}`, async t => {
+    const { output } = await repository(t, {
+      [retryFile]: retrySource, "src/retry-plan.ts": caller,
+      "test/retry-plan.test.ts": retryTest("makeRetryPlan", [
+        '  assert.deepEqual(makeRetryPlan(2, [25, 50]), { status: "complete" });',
+      ]),
+    }, retryHead);
+    assert.match(questions(output), /Find the reviewed policy for these inputs/);
+    assert.doesNotMatch(questions(output), /Caller test/);
+  });
+}
+
 test("a runtime candidate asks about the target environment and deduplicates identical gaps", async t => {
   const { result } = await repository(t, {
     "src/select.mjs": "export async function selectPolicy(moduleName) {\n  return import('./policy.mjs');\n}\n",
