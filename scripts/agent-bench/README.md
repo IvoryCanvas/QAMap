@@ -80,6 +80,48 @@ by a fixed rule. It covers regressions that the project fixed later, and a
 seeded random sample. The rules were registered before selection in
 [the external protocol](../../test/benchmarks/review-host/external/PROTOCOL.md).
 
+## Native QA and Test Authoring Pilot
+
+This separate Codex comparison asks the host for a structured QA report and
+one complete test file in its final response. Both arms get identical source
+trees and deliverable instructions. The QAMap arm also runs one exact local
+brief command. Codex runs read-only and the isolated grader executes the
+returned test bytes after the host exits. The host receipt covers QA and
+authoring. Execution by the independent grader is outside that receipt.
+
+```sh
+pnpm build
+node scripts/agent-bench/authoring-host.mjs --case shared-capacity \
+  --model "your-model-id" --out /tmp/qamap-authoring-rehearsal --dry-run
+node scripts/agent-bench/authoring-host.mjs --case p-debounce-33 \
+  --model "your-model-id" --reasoning-effort medium --runs 1 --fail-fast \
+  --out /tmp/qamap-authoring-live
+```
+
+Choose a fresh output path outside the repository for each invocation. The
+rehearsal materializes both checkouts and records their pins. It does not start
+the host or execute an authored test. The `shared-capacity` case is synthetic.
+The `p-debounce-33` case fetches the two pinned public PR revisions and checks
+their complete tree IDs. Run the live command with a working Codex login and
+a validated model choice. Provider charges can apply.
+
+Live grading requires Linux, Bubblewrap with unprivileged namespaces, and
+Node.js 22.18 or newer. The grader starts without network access or credentials
+and runs the artifact against pinned, read-only Git trees. It requires a pass
+on the fixed tree, the intended failure on the regression, and another pass
+on the fixed tree. Setup failures, skipped tests and unrelated errors fail the
+grade. If the sandbox is unavailable, the runner stops before the host call.
+
+Each arm directory preserves the native transcript, final answer, parsed
+report, authored test and result, when available. An exact report oracle checks
+the requested evidence lines and behavioral values. `summary.json` compares
+tokens only for pairs with complete host receipts and passing report and test
+grades on both sides. Input cache tokens are counted once. A negative
+`tokenDifference` means the assisted arm used fewer tokens. Keep incomplete
+pairs in the report and retain their transcripts for diagnosis.
+The command checks in those transcripts recognize common runners and QAMap
+invocations. Inspect the transcript when shell activity is ambiguous.
+
 ## Local CLI Experiment Guard
 
 `codex-session-guard.mjs` is a runner helper for separately controlled local CLI

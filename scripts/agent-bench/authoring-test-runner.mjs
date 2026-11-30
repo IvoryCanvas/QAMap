@@ -1,0 +1,208 @@
+import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import process from "node:process";
+import { isDeepStrictEqual, promisify } from "node:util";
+
+const exec = promisify(execFile);
+const maxArtifactBytes = 65_536;
+const maxTreeBytes = 16 * 1024 * 1024;
+const maxTreeFiles = 256;
+const maxOutputBytes = 65_536;
+const cleanEnv = { PATH: "/usr/bin:/bin", LANG: "C" };
+const gitEnv = { ...cleanEnv, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_OPTIONAL_LOCKS: "0",
+  GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" };
+const relativePath = /^(?:[\w.-]+\/)*[\w.-]+$/;
+const failureFields = new Set(["name", "code", "message", "actual", "expected"]);
+const safePath = (file) => typeof file === "string" && relativePath.test(file)
+  && file.split("/").every((part) => ![".", "..", ".git"].includes(part.toLowerCase()));
+
+// The trusted parent consumes Node test events. Authored code runs in Node's
+// separate test child, inside the same OS sandbox and without child permissions.
+const driver = `import { run } from 'node:test';
+const [file, timeout] = process.argv.slice(2);
+const publish = (record) => process.stdout.write(JSON.stringify(record) + '\\n');
+const boundedValue = (value) => {
+  try {
+    const text = JSON.stringify(value);
+    if (text && Buffer.byteLength(text) <= 2048) return JSON.parse(text);
+  } catch {}
+};
+let summary;
+const stream = run({ files: [file], isolation: 'process', concurrency: 1, timeout: Number(timeout),
+  execArgv: ['--permission', '--allow-fs-read=/fixture/*'] });
+for await (const { type, data } of stream) {
+  if (type === 'test:summary' && !data.file) summary = data.counts;
+  if (type === 'test:pass' || type === 'test:fail') {
+    const error = data.details?.error;
+    const cause = error?.cause;
+    publish({ type, name: data.name, line: data.line, failureType: error?.failureType,
+      error: cause && { name: cause.name, code: cause.code, message: typeof cause.message === 'string' ? cause.message.slice(0, 2048) : undefined,
+        actual: boundedValue(cause.actual), expected: boundedValue(cause.expected) } });
+  }
+  if (type === 'test:stdout' || type === 'test:stderr') process.stderr.write(data.message);
+}
+publish({ type: 'summary', counts: summary });
+process.exitCode = !summary || summary.failed || summary.cancelled ? 1 : 0;
+`;
+
+function runBounded(args, timeoutMs) {
+  return new Promise((resolve) => {
+    const child = spawn("bwrap", args, { env: cleanEnv, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const output = { stdout: [], stderr: [] };
+    let remaining = maxOutputBytes;
+    let timedOut = false;
+    let truncated = false;
+    let spawnFailed = false;
+    const stop = () => {
+      if (child.pid) {
+        try { process.kill(-child.pid, "SIGKILL"); } catch (error) {
+          if (error.code !== "ESRCH") child.kill("SIGKILL");
+        }
+      }
+    };
+    const deadline = setTimeout(() => { timedOut = true; stop(); }, timeoutMs);
+    for (const channel of ["stdout", "stderr"]) child[channel].on("data", (chunk) => {
+      const kept = Math.min(remaining, chunk.length);
+      if (kept) output[channel].push(chunk.subarray(0, kept));
+      remaining -= kept;
+      if (kept < chunk.length) { truncated = true; stop(); }
+    });
+    child.once("error", () => { spawnFailed = true; });
+    child.once("close", (exitCode, signal) => {
+      clearTimeout(deadline);
+      resolve({ exitCode, signal, timedOut, truncated, spawnFailed,
+        stdout: Buffer.concat(output.stdout).toString("utf8"), stderr: Buffer.concat(output.stderr).toString("utf8") });
+    });
+  });
+}
+
+let sandboxSetup;
+function configureSandbox() {
+  return sandboxSetup ??= (async () => {
+    const [major, minor] = process.versions.node.split(".").map(Number);
+    if (process.platform !== "linux" || major < 22 || major === 22 && minor < 18) return undefined;
+    // ldd inspects our own trusted Node executable, never a fixture or artifact.
+    const node = await fs.realpath(process.execPath);
+    const { stdout } = await exec("ldd", [node], { env: cleanEnv, timeout: 3000, maxBuffer: 65_536 });
+    if (stdout.includes("not found")) return undefined;
+    const libraries = [...new Set([...stdout.matchAll(/(?:=>\s+|^\s*)(\/[^\s]+)\s+\(/gm)].map(match => match[1]))];
+    if (!libraries.length) return undefined;
+    const args = ["--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL", "--die-with-parent", "--new-session",
+      "--clearenv", "--setenv", "HOME", "/tmp", "--setenv", "CI", "1", "--setenv", "LANG", "C", "--dev", "/dev",
+      "--size", "16777216", "--tmpfs", "/tmp", "--ro-bind", node, "/runtime/node",
+      ...libraries.flatMap(library => ["--ro-bind", library, library])];
+    const probe = await runBounded([...args, "--remount-ro", "/", "--", "/runtime/node", "--version"], 3000);
+    return probe.exitCode === 0 && !probe.signal && !probe.truncated && !probe.timedOut
+      && probe.stdout.trim() === process.version ? args : undefined;
+  })().catch(() => undefined);
+}
+
+export async function preflightAuthoringSandbox() {
+  return { available: Boolean(await configureSandbox()) };
+}
+
+async function stageCommit(repo, ref, directory, testPath, source) {
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(ref)) throw new Error("Fixture commit must be a full object ID.");
+  const git = (args, maxBuffer = maxTreeBytes) => exec("git", args, { cwd: repo, env: gitEnv, encoding: "buffer", timeout: 5000, maxBuffer });
+  const { stdout: commit } = await git(["rev-parse", "--verify", `${ref}^{commit}`]);
+  if (commit.toString().trim() !== ref) throw new Error("Fixture revision is not a commit.");
+  const { stdout } = await git(["ls-tree", "--full-tree", "-r", "-z", ref]);
+  const entries = stdout.toString().split("\0").filter(Boolean);
+  if (!entries.length || entries.length > maxTreeFiles) throw new Error("Fixture exceeds the tracked file limit.");
+  let bytes = source.length;
+  for (const entry of entries) {
+    const match = /^(100644|100755) blob ([a-f0-9]+)\t(.+)$/.exec(entry);
+    if (!match || !safePath(match[3]) || match[3] === testPath) throw new Error("Fixture must have regular files and the authored test must use a new path.");
+    const { stdout: contents } = await git(["cat-file", "blob", match[2]], maxTreeBytes - bytes);
+    bytes += contents.length;
+    if (bytes >= maxTreeBytes) throw new Error("Fixture exceeds the byte limit.");
+    const file = path.join(directory, match[3]);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, contents, { flag: "wx", mode: Number.parseInt(match[1].slice(-3), 8) });
+  }
+  const artifact = path.join(directory, testPath);
+  await fs.mkdir(path.dirname(artifact), { recursive: true });
+  await fs.writeFile(artifact, source, { flag: "wx" });
+}
+
+function failureOracle(value) {
+  if (typeof value === "string") return value.trim() ? { code: "ERR_ASSERTION", message: value } : undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const keys = Object.keys(value);
+  if (!keys.length || keys.some(key => !failureFields.has(key))) return undefined;
+  if (["name", "code", "message"].some(key => keys.includes(key) && (typeof value[key] !== "string" || !value[key].trim()))) return undefined;
+  if (!value.name && !value.code) return undefined;
+  return value;
+}
+
+function matchesFailure(test, expected) {
+  return test.failureType === "testCodeFailure" && test.error && Object.entries(expected).every(([field, value]) =>
+    field === "message" ? test.error.message?.includes(value) : isDeepStrictEqual(test.error[field], value));
+}
+
+async function executeStage(phase, args, directory, driverPath, testPath, timeoutMs) {
+  const file = `/fixture/${testPath}`;
+  const result = await runBounded([...args, "--ro-bind", directory, "/fixture", "--ro-bind", driverPath, "/harness/run.mjs",
+    "--remount-ro", "/", "--chdir", "/fixture", "--", "/runtime/node", "/harness/run.mjs", file, String(timeoutMs)], timeoutMs);
+  const tests = [];
+  let counts;
+  let malformedReceipt = false;
+  if (!result.truncated && !result.timedOut) {
+    for (const line of result.stdout.trim().split("\n")) {
+      if (!line) continue;
+      try {
+        const event = JSON.parse(line);
+        if (event.type === "summary") counts = event.counts;
+        else if (Number.isSafeInteger(event.line) && event.name !== file) tests.push(event);
+      } catch {
+        malformedReceipt = true;
+      }
+    }
+  }
+  return { phase, ...result, tests, counts, malformedReceipt };
+}
+
+export async function gradeAuthoredTest({ repo, fixed, regressed, testPath, source, expectedFailure, timeoutMs = 10_000 }) {
+  const stages = [];
+  const artifactSha256 = typeof source === "string" && Buffer.byteLength(source) <= maxArtifactBytes
+    ? createHash("sha256").update(source).digest("hex") : null;
+  const finish = (status) => ({ passed: status === "passed", status, stages, artifactSha256 });
+  if (!safePath(testPath) || !/\.[cm]?[jt]s$/.test(testPath) || !artifactSha256 || !source.trim()
+    || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120_000) return finish("invalid-artifact");
+  const oracle = failureOracle(expectedFailure);
+  if (!oracle) return finish("invalid-oracle");
+  const args = await configureSandbox();
+  if (!args) return finish("sandbox-unavailable");
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "qamap-authoring-grade-"));
+  try {
+    const fixedTree = path.join(directory, "fixed");
+    const regressionTree = path.join(directory, "regressed");
+    const driverPath = path.join(directory, "run.mjs");
+    const artifact = Buffer.from(source);
+    await fs.writeFile(driverPath, driver, { flag: "wx" });
+    await stageCommit(repo, fixed, fixedTree, testPath, artifact);
+    await stageCommit(repo, regressed, regressionTree, testPath, artifact);
+    const usable = (stage) => !stage.signal && !stage.timedOut && !stage.truncated && !stage.spawnFailed && !stage.malformedReceipt
+      && stage.counts?.tests > 0 && !stage.counts.cancelled && !stage.counts.skipped && !stage.counts.todo;
+    const passed = (stage) => usable(stage) && stage.exitCode === 0 && !stage.counts.failed
+      && stage.tests.some(test => test.type === "test:pass");
+    const fixedStage = await executeStage("fixed", args, fixedTree, driverPath, testPath, timeoutMs);
+    stages.push(fixedStage);
+    if (!passed(fixedStage)) return finish("fixed-failed");
+    const regressedStage = await executeStage("regressed", args, regressionTree, driverPath, testPath, timeoutMs);
+    stages.push(regressedStage);
+    const failures = regressedStage.tests.filter(test => test.type === "test:fail");
+    if (!usable(regressedStage) || regressedStage.exitCode !== 1 || !failures.length
+      || failures.length !== regressedStage.counts.failed || !failures.every(test => matchesFailure(test, oracle))) return finish("regression-not-detected");
+    const restored = await executeStage("restored-fixed", args, fixedTree, driverPath, testPath, timeoutMs);
+    stages.push(restored);
+    return finish(passed(restored) ? "passed" : "restored-fixed-failed");
+  } catch {
+    return finish("fixture-or-runner-error");
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+}
