@@ -25,8 +25,7 @@ export async function prepareRelease(directory, version, date, claudeVersion, op
   const channels = [...new Set(options.channels ?? [])].sort();
   assert.ok(channels.length && channels.every(channel => ["npm", "openai", "claude"].includes(channel)),
     "Explicit --channels npm,openai and/or claude are required");
-  assert.ok(!claudeVersion || channels.includes("claude"), "--claude-version requires the claude channel");
-  if (channels.includes("claude")) assert.ok(claudeVersion, "The claude channel requires an explicit --claude-version");
+  assert.ok(claudeVersion === undefined || channels.includes("claude"), "--claude-version requires the claude channel");
   const inputs = new Map();
   const read = async relative => {
     const content = await safeRead(directory, relative);
@@ -36,9 +35,11 @@ export async function prepareRelease(directory, version, date, claudeVersion, op
   const pkg = JSON.parse(await read("package.json"));
   const previous = pkg.version;
   version ??= previous;
-  if (version !== previous) assert.ok(channels.includes("npm") && channels.includes("openai"),
-    "npm and OpenAI portable versions are coupled; select both channels explicitly to change them");
-  if (!channels.includes("npm")) assert.equal(version, previous, "Unselected npm version cannot change");
+  // Older release commands may repeat the shared version with --claude-version.
+  claudeVersion ??= version;
+  assert.equal(claudeVersion, version, "--claude-version must match the shared QAMap version");
+  if (version !== previous) assert.ok(["npm", "openai", "claude"].every(channel => channels.includes(channel)),
+    "Select npm,openai,claude together to change the QAMap version");
   for (const source of Object.values(directoryPluginSources)) await read(source);
   await checkDirectoryPlugin(directory);
   assert.match(version, /^\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?$/, "Use a release or alpha/beta/rc semantic version");
@@ -58,6 +59,7 @@ export async function prepareRelease(directory, version, date, claudeVersion, op
   edits.set("package-lock.json", `${JSON.stringify(lock, null, 2)}\n`);
   for (const file of [".codex-plugin/plugin.json", ".claude-plugin/plugin.json"]) {
     const data = JSON.parse(await read(file));
+    assert.equal(data.version, previous, `${file} must match the npm package version`);
     data.version = version;
     if (file.startsWith(".codex")) {
       data.requires_local_executor = true;
@@ -72,9 +74,7 @@ export async function prepareRelease(directory, version, date, claudeVersion, op
   }
   const claudeManifest = "plugins/claude/.claude-plugin/plugin.json";
   const claude = JSON.parse(await read(claudeManifest));
-  claudeVersion ??= claude.version;
-  assert.match(claudeVersion, /^\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?$/, "Use a semantic version for the Claude plugin");
-  claude.version = claudeVersion;
+  claude.version = version;
   edits.set(claudeManifest, `${JSON.stringify(claude, null, 2)}\n`);
   const submission = JSON.parse(await read("plugin/submission.json"));
   submission.releaseNotes = releaseNotes;
@@ -89,7 +89,7 @@ export async function prepareRelease(directory, version, date, claudeVersion, op
       .replaceAll(`${previous} 스킬에는`, `${version} 스킬에는`));
   }
   edits.set("plugins/claude/README.md", edits.get("plugins/claude/README.md")
-    .replace(/Claude plugin version: \*\*[^*]+\*\*/, `Claude plugin version: **${claudeVersion}**`));
+    .replace(/Claude plugin version: \*\*[^*]+\*\*/, `Claude plugin version: **${version}**`));
   const changelog = await read("CHANGELOG.md");
   edits.set("CHANGELOG.md", version === previous || changelog.includes(`## ${version} - ${date}`) ? changelog
     : changelog.replace("## Unreleased\n", `## Unreleased\n\n## ${version} - ${date}\n\nnpm and plugin publication are separate steps.\nSee the [${version} release record](docs/releases/${version}.md).\n`));
@@ -99,8 +99,7 @@ export async function prepareRelease(directory, version, date, claudeVersion, op
     }
   }
   const selected = file => {
-    if (file.startsWith("plugins/claude/")) return channels.includes("claude")
-      || channels.includes("npm") && ["plugins/claude/README.md", "plugins/claude/skills/qamap-pr-qa/SKILL.md"].includes(file);
+    if (file.startsWith("plugins/claude/")) return channels.includes("claude");
     if (file === ".codex-plugin/plugin.json" || file === "plugin/submission.json") return channels.includes("openai");
     return channels.includes("npm");
   };

@@ -6,6 +6,9 @@ This runbook defines the release process for `qamap`. It is intentionally conser
 
 QAMap keeps major and minor changes deliberately rare during `0.x` development.
 
+- Only change a version or create a release tag at the maintainer's explicit request.
+- Use one version for npm, OpenAI and Claude. Keep features and performance aligned.
+  Document any policy-specific differences and check that the shared CLI still returns equivalent review evidence.
 - Patch is the default for bug fixes, inference quality, performance, internal architecture, benchmarks, documentation, and additional adapters that preserve the existing CLI, schema, and safety contracts.
 - Minor is reserved for a new product-level capability, an incompatible CLI or manifest contract, or a meaningful change to default execution and safety behavior.
 - Risky minor work should ship through `alpha`, `beta`, and `rc` prereleases before the final minor.
@@ -45,19 +48,18 @@ Before publishing, confirm:
 ## Prepare Versions And Review Bundles
 
 Write `docs/releases/X.Y.Z.md` first, including a `Plugin release notes` section.
-Choose the target channels, versions and date explicitly. The command previews
+Choose the shared version and date explicitly. The command previews
 file changes and input hashes by default; it does not write, tag or publish.
 Replace the placeholders before running:
 
 ```sh
-pnpm release:prepare --channels npm,openai,claude --version X.Y.Z --claude-version X.Y.Z --date YYYY-MM-DD
+pnpm release:prepare --channels npm,openai,claude --version X.Y.Z --date YYYY-MM-DD
 ```
 
-Use the same `X.Y.Z` for the npm package, OpenAI portable manifest, and native
-Claude Directory plugin when preparing a QAMap release. Select all three
-channels and use that version for both `--version` and `--claude-version`.
-A Claude-only revision can still use `--channels claude` with an explicit
-`--claude-version`.
+Version changes require all three channels. The optional legacy flag
+`--claude-version` must match the shared version. Use `--channels claude`
+at the current version for a Claude policy correction. Keep the original
+published tag and identify the correction by its Git commit.
 
 After reviewing the complete file list, before/after hashes and source commit,
 repeat the same selections with `--apply --plan-sha256 <preview-digest>`. A stale

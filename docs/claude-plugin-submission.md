@@ -1,11 +1,10 @@
 # Claude Directory Submission
 
-Release preparation previews changes by default. Explicitly select
-`--channels claude --claude-version X.Y.Z --date YYYY-MM-DD` for a native Claude
-revision; no other channel's version is changed. A combined CLI/OpenAI release
-requires `--channels npm,openai --version A.B.C`; add the Claude channel and its
-explicit version only when intended. Apply only after reviewing the matching
-plan hash; see [release preparation](releasing.md#prepare-versions-and-review-bundles).
+Use one maintainer-approved version for npm, OpenAI and Claude.
+For a Claude policy correction, keep the current version and validate the
+new source commit. If the directory requires a new version, consult the
+maintainer before preparing a shared release. See
+[release preparation](releasing.md#prepare-versions-and-review-bundles).
 `pnpm plugin:bundle` generates
 an inspection ZIP and copyable source/data-handling fields. The
 [review preparation guide](plugin-review-preparation.md) links the management
@@ -73,8 +72,10 @@ findings, suggested verification and unknowns. Report recommendations do not
 authorize project commands, E2E generation, preference changes or manifest repair.
 Those features remain available through the separate CLI, outside this plugin.
 There is no advanced execution guide in the installed Claude bundle and no
-delegation to one. Local reports and analysis caches are still written; this is
-not a claim that analysis performs no filesystem writes or a sandbox around the CLI.
+delegation to one. The plugin uses `--no-report`, `QAMAP_REPOSITORY_CACHE=off`
+and `QAMAP_IMPORT_CACHE=off` for each invocation, including one-time consent.
+These settings suppress QAMap reports and index caches for this command.
+They do not change standalone CLI defaults or constrain other programs.
 
 Installation is a separate user task and downloads npm packages. The caller
 still uses model tokens when interpreting the local report.
@@ -84,14 +85,14 @@ still uses model tokens when interpreting the local report.
 Edit the Claude-specific manifest, skill and README in `plugins/claude` directly.
 The root portable skill and legacy manifest remain separate and follow the CLI
 release. Refresh only the shared icon and policy copies with the command below.
-Update the required CLI pin when preparing a CLI release; bump the Claude
-manifest version for every Claude plugin release, including plugin-only changes.
+Update the CLI pin and the Claude manifest together with npm and OpenAI.
+Keep directory policy adjustments limited to the affected workflow.
 
 ```sh
 node scripts/directory-plugin.mjs --write
 pnpm plugin:check
 node --test test/directory-plugin.test.mjs
-claude plugin validate plugins/claude
+claude plugin validate --profile directory --strict plugins/claude
 ```
 
 The normal CI plugin check rejects extra files, symbolic links, oversized files,
@@ -100,11 +101,10 @@ It preserves the Claude-specific skill instead of restoring the portable executi
 The npm smoke also checks that this directory-only copy stays out of the npm
 package. Do not add ignore rules to conceal files from the directory scanner.
 
-Claude Code 2.1.247 recognizes `displayName` but warns that the four directory
-link fields listed below are unknown and ignores them at runtime. The submission
-portal reads those fields. Local validation passes with these four warnings;
-`--strict` fails because it treats warnings as errors. Inspect the reported
-fields rather than treating other validation warnings as expected.
+Claude Code 2.1.247 warned about four directory link fields read by the
+submission portal. Newer validators may recognize them. Inspect each reported
+field before changing it. A passing local directory profile does not include
+the portal's safety scan or directory policy review.
 
 Local validation and an isolated installation verify packaging, not directory
 approval. Review any remaining portal warnings and policy holds on their
@@ -186,10 +186,11 @@ the other surfaces. The skill requires access to a local checkout and terminal;
 the presence of a listing is not proof of execution support in every app.
 
 Use the current manifest's version and description. For data handling, explain
-that the plugin reads the selected local repository, writes local reports and
-returns evidence to Claude. Reports can contain source excerpts and data already
-in that repository. The local analysis engine does not call a model or upload
-source; Claude's handling of the returned content is governed by the host.
+that the plugin reads the selected local repository and returns evidence to
+Claude with QAMap report storage and both index caches disabled. The evidence
+can include source excerpts and data already in the repository. Local analysis
+does not call a model or upload source. The host governs Claude's handling of
+the returned content.
 
 No provider API key is required by the plugin. Developer-only paid model
 benchmarks are not included. Separate CLI installation and project commands can

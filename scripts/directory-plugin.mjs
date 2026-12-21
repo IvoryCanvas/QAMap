@@ -43,8 +43,8 @@ export async function checkDirectoryPlugin(root = repositoryRoot) {
   }
   const manifest = JSON.parse(await readFile(path.join(bundle, ".claude-plugin/plugin.json"), "utf8"));
   const pkg = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
-  // Claude can ship a plugin-only revision without republishing the CLI.
   assert.match(manifest.version, /^\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?$/);
+  assert.equal(manifest.version, pkg.version, "Claude plugin version must match the npm package version");
   assert.equal(manifest.name, "qamap");
   const skill = await readFile(path.join(bundle, "skills/qamap-pr-qa/SKILL.md"), "utf8");
   assert.ok(skill.includes(`@ivorycanvas/qamap@${pkg.version}`), "Update the Claude skill's required CLI version");

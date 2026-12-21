@@ -13,8 +13,8 @@ On 42 public pull requests from 12 open-source projects, Claude Code used 44%
 fewer tokens with the brief than alone; the blind-graded review preference leaned
 slightly to Claude Code alone and was not significant. See the
 [measured results](https://github.com/IvoryCanvas/QAMap/blob/main/test/benchmarks/review-host/external/RESULTS.md).
-These receipts describe the earlier build that became 0.5.2, not a measurement
-of 0.5.3. No new token or review-quality improvement is claimed for this release.
+These measurements cover the earlier build that became 0.5.2.
+No new token or review-quality improvement is claimed for this release.
 Source, issues and documentation: [IvoryCanvas/QAMap](https://github.com/IvoryCanvas/QAMap).
 
 ![QAMap](.claude-plugin/icon.svg)
@@ -45,10 +45,16 @@ the skill checks consent first and offers QAMap if no choice is recorded.
 Installing the plugin does not grant consent. A refusal leaves the repository
 unanalyzed by QAMap.
 
-The skill runs `qamap qa brief --require-consent` once and waits for completion.
-It reviews that report rather than repeatedly searching the same source. An
-explicit request for QAMap can authorize a single run. Lasting preferences are
-managed separately by the user; the plugin does not modify those preferences.
+The skill waits for one local brief and reuses the evidence it prints.
+It disables report storage and both analysis caches for that command only.
+
+```sh
+QAMAP_REPOSITORY_CACHE=off QAMAP_IMPORT_CACHE=off qamap qa brief --require-consent --no-report
+```
+
+An explicit request for QAMap can authorize a single run without
+`--require-consent`. All other settings stay in effect. The plugin does
+not change user preferences.
 
 The plugin reports suggested checks as a checklist and then stops. It does not
 execute a command recommended by the report. Requests to run tests, install
@@ -63,11 +69,10 @@ for arbitrary commands the user runs separately.
 ## Data And Model Use
 
 QAMap reads the selected repository's code, tests, configuration and Git history.
-The brief command writes private local reports under the user's `QAMap-reports`
-directory by default, or the explicitly selected output directory. Reports may
-contain source excerpts and personal data already present in the repository.
-Users control report retention and deletion; temporary analysis caches have
-separate retention rules in the [privacy notice](PRIVACY.md).
+The plugin's command returns evidence to Claude without saving a QAMap
+report or writing repository and import index caches. The evidence can
+include source excerpts and personal data already present in the repository.
+Running the standalone CLI with its defaults can still save reports and caches.
 
 The analysis engine does not upload source or call a model. Claude receives the
 returned evidence under the host's data policies and uses model tokens to

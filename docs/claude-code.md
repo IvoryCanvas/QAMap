@@ -60,10 +60,10 @@ its diff, tests, callers, QA focus and unknowns. The default command checks
 recorded consent before analysis:
 
 ```sh
-qamap qa brief --require-consent
+QAMAP_REPOSITORY_CACHE=off QAMAP_IMPORT_CACHE=off qamap qa brief --require-consent --no-report
 ```
 
-For a one-time request, the skill may omit that flag after your explicit consent.
+For a one-time request, the skill may omit only `--require-consent` after your explicit consent.
 To manage an ongoing preference yourself, choose the command for the scope and
 action you want; do not run every line as a setup sequence:
 
@@ -106,10 +106,11 @@ One brief avoids repeated discovery but does not guarantee token savings or
 complete bug coverage. [Measurements and limits](release-validation.md) are
 separate from directory approval.
 
-The brief saves full reports locally under `~/QAMap-reports/qa-*` by default.
-Reports may contain private source or data already in the repository. You control
-retention and sharing; saving a report does not mean tests passed.
+The Claude plugin returns the brief to Claude with report storage and both
+index caches disabled for that run. The standalone CLI still saves reports
+under `~/QAMap-reports/qa-*` by default. Both the brief and saved reports
+may contain private source or data already in the repository.
 
-npm, OpenAI and Claude directory versions update independently. Confirm the
-plugin's required CLI version after an update. See the
+npm, OpenAI and Claude share one version for each release. Publication dates
+can differ. Confirm the plugin's required CLI version after an update. See the
 [Claude submission runbook](claude-plugin-submission.md) for maintainer updates.
