@@ -219,6 +219,11 @@ uses the Claude Code runner and pinned public commits. Register new cases before
 reading reviews or tuning the engine. Keep host usage and review grades together
 for each complete pair, and retain failed attempts separately.
 
+The [native QA and test-authoring pilot](../scripts/agent-bench/README.md#native-qa-and-test-authoring-pilot)
+collects a structured report and test source in the same host receipt. An
+isolated runner checks the identical authored test against fixed and regressed
+trees before the pair can support a token comparison.
+
 ## Run the execution contract
 
 The static benchmark proves that QAMap selected and mapped the expected QA. The execution benchmark asks the harder question: can the generated test distinguish the fixed behavior from a known regression?

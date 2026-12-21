@@ -334,14 +334,21 @@ const segments = (command) => [command, ...nested(command)].flatMap((text) => te
   .split(/&&|\|\||;|\||\n/).map((segment) => segment.trim().replace(wrapper, "")));
 const testRunner = /^(?:(?:npx|pnpm(?:\s+(?:exec|dlx))?|yarn|bunx?|npm(?:\s+exec)?)\s+(?:run\s+)?(?:test|vitest|jest|playwright|mocha|ava)\b|(?:vitest|jest|mocha|ava|pytest)\b|playwright\s+test\b|node\s+--test\b|python3?\s+-m\s+(?:pytest|unittest)\b|(?:uv|poetry)\s+run\s+(?:pytest|python3?\s+-m\s+pytest)\b|go\s+test\b|make\s+test\b|cargo\s+test\b|(?:npm|pnpm|yarn|bun)\s+(?:i|install|ci|add)\b|pip3?\s+install\b|uv\s+(?:sync|pip\s+install)\b|poetry\s+install\b)/;
 
-export function executedTests(commands) {
-  return commands.some((command) => segments(command).some((segment) => testRunner.test(segment)));
+const directNodeTest = /^node\s+(?:\S*\/)?(?:test\.[cm]?js|\S+\.(?:test|spec)\.[cm]?js)(?:\s|$)/;
+const normalizedExecutable = segment => segment.replace(/^\/[^\s]*\//, "");
+
+export function executedTests(commands, { includeDirectNode = false } = {}) {
+  return commands.some(command => segments(command).some(segment => {
+    const executable = includeDirectNode ? normalizedExecutable(segment) : segment;
+    return testRunner.test(executable) || includeDirectNode && directNodeTest.test(executable);
+  }));
 }
 
 // QAMap counts only as a command word, not as part of a temporary directory name.
-export function ranQamap(commands) {
+export function ranQamap(commands, { includeDirectNode = false } = {}) {
   return commands.some((command) => segments(command).some((segment) =>
-    /^(?:(?:npx|pnpm\s+dlx|bunx)\s+(?:-{1,2}\S+\s+)*)?(?:\S*\/)?(?:@ivorycanvas\/)?qamap(?:@\S+)?\s+[a-z]/.test(segment)));
+    /^(?:(?:npx|pnpm\s+dlx|bunx)\s+(?:-{1,2}\S+\s+)*)?(?:\S*\/)?(?:@ivorycanvas\/)?qamap(?:@\S+)?\s+[a-z]/.test(segment)
+    || includeDirectNode && /^node\s+(?:\S*\/)?dist\/cli\.js\s+(?:qa|report)\b/.test(normalizedExecutable(segment))));
 }
 
 async function host(prompt, { model, cwd, tools }) {

@@ -62,6 +62,16 @@ test("QAMap use counts the command word, not a temporary directory named after i
   assert.equal(ranQamap(["grep -rn foo /tmp/qamap-external-abc/repo/src"]), false);
 });
 
+test("the native authoring gate recognizes direct test files and the built CLI", () => {
+  const options = { includeDirectNode: true };
+  assert.equal(executedTests(["/bin/bash -lc '/usr/bin/node --test test/queue.test.mjs'"], options), true);
+  assert.equal(executedTests(["node test.js"], options), true);
+  assert.equal(executedTests(["node --check test.js"], options), false);
+  assert.equal(executedTests(["sed -n '1,20p' test.js"], options), false);
+  assert.equal(ranQamap(["node /tmp/qa-tool/dist/cli.js qa brief --no-report"], options), true);
+  assert.equal(ranQamap(["sed -n '1,20p' /tmp/qa-tool/dist/cli.js"], options), false);
+});
+
 test("pairwise grading keeps both reviews verbatim", () => {
   const prompt = pairPrompt("first review", "second review");
   assert.ok(prompt.includes("REVIEW A:\n<<<\nfirst review\n>>>"));
