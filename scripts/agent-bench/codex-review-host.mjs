@@ -19,10 +19,11 @@ function ranBrief(command, expected) {
   return wrapper?.[2] === expected;
 }
 
-export function summarizeCodexRun(stdout, { requireQamapBrief = false, expectedBriefCommand } = {}) {
+export function summarizeCodexRun(stdout, { requireQamapBrief = false, expectedBriefCommand, isQamapCommand } = {}) {
   const events = [], tools = [], commands = [], answers = [];
   let malformed = false;
   let qamapBriefObserved = false;
+  let qamapCommandAttempts = 0;
   for (const line of stdout.split("\n").filter(line => line.trim())) {
     try {
       const event = JSON.parse(line);
@@ -37,7 +38,10 @@ export function summarizeCodexRun(stdout, { requireQamapBrief = false, expectedB
     if (["command_execution", "mcp_tool_call", "web_search", "file_change"].includes(item.type)) tools.push(item.type);
     if (item.type === "command_execution") {
       commands.push(item.command);
-      if (item.exit_code === 0 && ranBrief(item.command, expectedBriefCommand)
+      const matches = ranBrief(item.command, expectedBriefCommand);
+      // Count failed retries too. Only structured authoring pins a single invocation.
+      if (expectedBriefCommand && (matches || isQamapCommand?.(item.command))) qamapCommandAttempts++;
+      if (item.exit_code === 0 && matches
         && /^QAMap brief:/m.test(item.aggregated_output ?? "")) qamapBriefObserved = true;
     }
   }
@@ -49,6 +53,7 @@ export function summarizeCodexRun(stdout, { requireQamapBrief = false, expectedB
     && (usage.total_tokens === undefined || usage.total_tokens === usage.input_tokens + usage.output_tokens);
   const failed = events.some(event => event.type === "turn.failed" || event.type === "error");
   const policyViolations = [...new Set(tools.filter(tool => ["mcp_tool_call", "web_search", "file_change"].includes(tool)))];
+  if (requireQamapBrief && expectedBriefCommand && qamapCommandAttempts > 1) policyViolations.push("repeated-qamap-command");
   return {
     completed: !!valid && !failed && !!answers.at(-1)?.trim() && policyViolations.length === 0
       && (!requireQamapBrief || qamapBriefObserved),

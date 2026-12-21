@@ -26,6 +26,7 @@ const taskPrompt = (entry) => [
   `Return the structured QA report and the complete source for one new ${entry.testPath} file in testSource.`,
   "Keep the report specific to the requested evidence and contracts. Record any unresolved uncertainty.",
   "Author the test in your response. Do not run tests, install dependencies, edit files, or use remote tools.",
+  "Use imports that resolve on both revisions. Separate the intended change from new regressions in named tests.",
   "The independent grader runs the exact test bytes later. Use execution not-run in your report.",
 ].join("\n");
 
@@ -84,7 +85,8 @@ async function recordRun(entry, options) {
       const response = await runHost({ cwd: repo, home, prompt, transcript, host: "codex", model: study.model,
         outputSchema, reasoningEffort: study.reasoningEffort, timeoutMs: study.timeoutMs, maxOutputBytes: 8 * 1024 * 1024 });
       const summary = summarizeCodexRun(response.stdout, arm === "qamap"
-        ? { requireQamapBrief: true, expectedBriefCommand: briefCommand } : {});
+        ? { requireQamapBrief: true, expectedBriefCommand: briefCommand,
+          isQamapCommand: command => typeof command === "string" && ranQamap([command], { includeDirectNode: true }) } : {});
       const changed = JSON.stringify(before) !== JSON.stringify(await gitState(repo));
       const parsed = parseAuthoringAnswer(summary.answer, entry.expected);
       const commands = summary.commands.filter(command => typeof command === "string");

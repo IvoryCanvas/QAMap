@@ -5,7 +5,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { gradeAuthoredTest, preflightAuthoringSandbox } from "../scripts/agent-bench/authoring-test-runner.mjs";
+import { gradeAuthoredComparison, gradeAuthoredTest, preflightAuthoringSandbox } from "../scripts/agent-bench/authoring-test-runner.mjs";
 
 async function fixture(t) {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), "qamap-authoring-fixture-"));
@@ -115,4 +115,33 @@ test("a runaway authored test stops at the output or wall-time limit", async (t)
   const timeout = await gradeAuthoredTest({ ...input, timeoutMs: 300, source: `${imports}\ntest('loops', () => { for (;;) {} });` });
   assert.equal(timeout.status, "fixed-failed");
   assert.equal(timeout.stages[0].timedOut, true);
+});
+
+test("mixed grading separates opposite behavioral changes and a base-only load failure", async t => {
+  if (!(await preflightAuthoringSandbox()).available) return t.skip("isolated Node sandbox unavailable");
+  const { repo, regressed: base, testPath } = await fixture(t);
+  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  await fs.writeFile(path.join(repo, "product.mjs"),
+    "export const remaining = (limit, used) => Math.max(0, limit - used - 1);\n");
+  await fs.writeFile(path.join(repo, "new.mjs"), "export default 1;\n");
+  git("add", "product.mjs", "new.mjs");
+  git("commit", "-qm", "clamp below zero but lose one available slot");
+  const head = git("rev-parse", "HEAD");
+  const source = `${imports}
+test('clamp', () => assert.equal(remaining(1, 4), 0));
+test('available', () => assert.equal(remaining(4, 1), 3));
+`;
+  const review = { sha256: createHash("sha256").update(source).digest("hex"),
+    requirements: { minimum: "fix", positive: "regression" },
+    tests: [{ name: "clamp", line: 4, requirement: "minimum" }, { name: "available", line: 5, requirement: "positive" }] };
+  const input = { repo, base, head, testPath, source, review };
+  const result = await gradeAuthoredComparison(input);
+  assert.equal(result.passed, true, JSON.stringify(result));
+  assert.deepEqual(result.stages.map(s => s.exitCode), [1, 1, 1]);
+  assert.deepEqual(result.comparison.tests.map(t => t.outcome), ["fix", "regression"]);
+  const bad = await gradeAuthoredComparison({ ...input, source: source + "import '../new.mjs';\n", review: undefined });
+  assert.equal(bad.status, "module-load-error", JSON.stringify(bad));
+  assert.equal(bad.phase, "base");
+  assert.equal(bad.passed, false);
+  await assert.rejects(fs.stat(path.join(repo, testPath)), { code: "ENOENT" });
 });

@@ -330,7 +330,15 @@ export function bashCommands(stdout) {
 const wrapper = /^(?:(?:timeout(?:\s+-\S+)*\s+\d+[smhd]?|env(?:\s+-\S+)*|sudo(?:\s+-\S+)*|nice(?:\s+-n\s*-?\d+)?|nohup|time|command)\s+|\S+=\S+\s+)+/;
 const nested = (command) => [...command.matchAll(/\b(?:ba|z)?sh\s+(?:-\S+\s+)*-[a-z]*c\s+(['"])((?:(?!\1)[^\\]|\\.)*)\1|\bsu\s+(?:-\S*\s+)*\S+\s+-c\s+(['"])((?:(?!\3)[^\\]|\\.)*)\3/g)]
   .map((match) => match[2] ?? match[4]);
-const segments = (command) => [command, ...nested(command)].flatMap((text) => text.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, "''")
+// Retain only known command tokens when paths are quoted, including paths
+// with spaces. Never feed separators from a quoted argument back into split.
+function quotedToken(literal) {
+  const word = literal.slice(1, -1);
+  if (/(?:^|\/)qamap$/.test(word)) return "qamap";
+  if (/(?:^|\/)dist\/cli\.js$/.test(word)) return "dist/cli.js";
+  return "''";
+}
+const segments = (command) => [command, ...nested(command)].flatMap((text) => text.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, quotedToken)
   .split(/&&|\|\||;|\||\n/).map((segment) => segment.trim().replace(wrapper, "")));
 const testRunner = /^(?:(?:npx|pnpm(?:\s+(?:exec|dlx))?|yarn|bunx?|npm(?:\s+exec)?)\s+(?:run\s+)?(?:test|vitest|jest|playwright|mocha|ava)\b|(?:vitest|jest|mocha|ava|pytest)\b|playwright\s+test\b|node\s+--test\b|python3?\s+-m\s+(?:pytest|unittest)\b|(?:uv|poetry)\s+run\s+(?:pytest|python3?\s+-m\s+pytest)\b|go\s+test\b|make\s+test\b|cargo\s+test\b|(?:npm|pnpm|yarn|bun)\s+(?:i|install|ci|add)\b|pip3?\s+install\b|uv\s+(?:sync|pip\s+install)\b|poetry\s+install\b)/;
 
