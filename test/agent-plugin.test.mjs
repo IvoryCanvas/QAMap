@@ -51,6 +51,10 @@ test("native agent plugin manifests expose one shared QAMap skill", async () => 
   assert.match(skill, /Look for bugs before planning tests/);
   assert.match(skill, /Keep reads to these checks/);
   assert.match(skill, /Tests stay `not-run`/);
+  assert.match(skill, /For a review-only request, stop\s+after the report/);
+  assert.match(skill, /If the user asks to add or update tests, write the tests in the repository/);
+  assert.match(skill, /Run project tests only when the user asks for execution or has already\s+authorized it/);
+  assert.match(reference, /include\s+`--include-working-tree` when the authored tests are uncommitted/);
   assert.match(skill, /Respect a refusal or a request for independent review/);
   assert.match(skill, /installation is not consent/);
   assert.match(skill, /Do not retry,\s+install, upgrade/);

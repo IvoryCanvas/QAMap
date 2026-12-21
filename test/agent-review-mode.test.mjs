@@ -16,14 +16,21 @@ test("report review preference is opt-in, persistent, reversible and confined to
     const original = "# Personal instructions\nKeep existing guidance.\n";
     await fs.writeFile(file, original);
     await initAgentSetup(root);
-    assert.doesNotMatch(await read(), /qamap:review-mode:report/);
+    const ask = await read();
+    assert.doesNotMatch(ask, /qamap:review-mode:report/);
     await initAgentSetup(root, { reviewMode: "report" });
     const approved = await read();
     assert.ok(approved.startsWith(original));
     assert.match(approved, /qamap:review-mode:report/);
     assert.match(approved, /Do not ask again/);
     assert.match(approved, /\nqamap qa brief\n/);
-    assert.match(approved, /Tests stay `not-run`/);
+    for (const instructions of [ask, approved]) {
+      assert.match(instructions, /Tests stay `not-run` in the brief\. Stop after the report for a review-only or read-only request/);
+      assert.match(instructions, /When the user explicitly asks to add or update tests, write focused tests/);
+      assert.match(instructions, /An explicit request authorizes the requested edits/);
+      assert.match(instructions, /Run project tests only when the user asks for execution or has already authorized it/);
+      assert.match(instructions, /exact command and observed result/);
+    }
     assert.match(approved, /Bash `timeout: 600000`/);
     assert.match(approved, /Do not background, poll or restart it/);
     assert.match(approved, /Use the brief as your map, not your limit/);
