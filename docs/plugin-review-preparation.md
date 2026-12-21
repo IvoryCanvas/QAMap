@@ -1,9 +1,7 @@
 # Plugin Review Preparation
 
-The same project has three independent deliveries: npm, OpenAI and Claude.
-Claude plugin revisions can differ from the required CLI version. The generated
-field sheet records both; use the Claude-specific archive version rather than
-assuming every artifact has the npm version.
+npm, OpenAI and Claude use the same version. Publication timing can differ.
+The generated fields and both archives must match the required CLI version.
 Generated files contain public metadata, not developer credentials, legal
 attestations or claims that reviewers have executed the supplied examples.
 

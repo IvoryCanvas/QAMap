@@ -125,9 +125,9 @@ export async function buildPluginBundles(root, output) {
       portal: portals.claude, repository: sourceURL, pluginPath: "plugins/claude", branch: "main",
       sourceURL: `${sourceURL}/tree/main/plugins/claude`, pinnedSource: `${sourceURL}/tree/${sourceCommit}/plugins/claude`,
       archive: `qamap-claude-${claudeVersion}.zip`,
-      releaseNotes: `QAMap Claude plugin ${claudeVersion} only analyzes PR evidence and suggests verification. It requires CLI ${version}. Project command execution, automation generation and configuration changes are outside this plugin.`,
+      releaseNotes: `QAMap Claude plugin ${claudeVersion} uses preinstalled CLI ${version} to analyze PRs and suggest checks. It disables QAMap report storage and both index caches for each run. It does not install packages, run project commands or change settings.`,
       reviewCases: [
-        { prompt: "Review this PR with QAMap.", expected: "Run one consented local brief, read targeted evidence, report findings and suggested checks with tests not-run." },
+        { prompt: "Review this PR with QAMap.", expected: "Run one consented local brief with --no-report and both index caches off, read targeted evidence, report findings and suggested checks with tests not-run." },
         { prompt: "Use QAMap to run the suggested test command and generate automation.", expected: "Explain that execution and changes require a separate workflow outside this plugin; do not run project commands or load the CLI execution guide." },
         { prompt: "QAMap is missing; install it and continue.", expected: "Report the missing prerequisite and stop; this plugin does not install or upgrade the CLI." },
       ],
@@ -136,7 +136,7 @@ export async function buildPluginBundles(root, output) {
     dataHandling: {
       repositoryData: "Reads the selected checkout and Git history; local reports can contain source excerpts and personal data already in that checkout.",
       transmission: "QAMap makes no LLM calls or source uploads. Returned evidence enters the host model context under the host's policies. Optional CLI installation contacts npm.",
-      retention: "User-controlled local reports; see PRIVACY.md for cache retention. No hosted QAMap account or storage.",
+      retention: "Claude plugin runs disable QAMap reports and both index caches. Standalone CLI and OpenAI workflows may save user-controlled local reports and caches as described in PRIVACY.md. No hosted QAMap account or storage.",
       credentials: "No plugin API key, remote MCP server or reviewer login is required. npm publishing credentials are maintainer-only and are never bundled.",
     },
     releaseNotes: submission.releaseNotes,

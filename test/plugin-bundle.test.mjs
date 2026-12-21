@@ -52,6 +52,7 @@ test("review bundles omit development and publishing inputs and expose usable ma
   assert.equal(fields.openai.portal, "https://platform.openai.com/plugins");
   assert.equal(fields.claude.portal, "https://claude.ai/directory/manage");
   assert.equal(fields.claude.version, result.claudeVersion);
+  assert.equal(fields.claude.version, result.version);
   assert.equal(fields.claude.requiredCLI, result.version);
   assert.equal(fields.claude.scope, "analysis-only");
   assert.equal(fields.releaseNotes, manifest.extensions["com.openai"].publication.release_notes);
@@ -91,8 +92,7 @@ test("release preparation aligns current pins, preserves history and can be repe
   const patchVersion = offset => `${major}.${minor}.${patch + offset}`;
   const version = patchVersion(1);
   const nextVersion = patchVersion(2);
-  const nativeVersion = patchVersion(3);
-  const rejectedVersion = patchVersion(4);
+  const all = ["npm", "openai", "claude"];
   const preparedOn = "2030-01-01";
   const versionNotes = release => path.join(copy, "docs/releases", `${release}.md`);
   const writeNotes = release => writeFile(versionNotes(release),
@@ -111,49 +111,55 @@ test("release preparation aligns current pins, preserves history and can be repe
   };
   const before = await readFile(path.join(copy, "package.json"));
   await assert.rejects(prepareRelease(copy, version, preparedOn, nextVersion), /channels/);
-  const preview = await prepareRelease(copy, version, preparedOn, nextVersion, { channels: ["npm", "openai", "claude"] });
+  await assert.rejects(prepareRelease(copy, version, preparedOn, nextVersion, { channels: all }), /must match the shared/);
+  const preview = await prepareRelease(copy, version, preparedOn, undefined, { channels: all });
   assert.equal(preview.applied, false);
+  assert.equal(preview.claudeVersion, version);
   assert.deepEqual(await readFile(path.join(copy, "package.json")), before);
-  await assert.rejects(prepareRelease(copy, version, preparedOn, nextVersion,
-    { channels: ["npm", "openai", "claude"], apply: true, expectedPlan: "0".repeat(64) }), /preview again/);
+  await assert.rejects(prepareRelease(copy, version, preparedOn, undefined,
+    { channels: all, apply: true, expectedPlan: "0".repeat(64) }), /preview again/);
   assert.deepEqual(await readFile(path.join(copy, "package.json")), before);
-  await apply(version, preparedOn, nextVersion, ["npm", "openai", "claude"]);
-  await apply(version, preparedOn, undefined, ["npm", "openai"]);
+  await apply(version, preparedOn, undefined, all);
+  await apply(version, preparedOn, version, all);
   assert.equal((await json(path.join(copy, "package.json"))).version, version);
+  assert.equal((await json(manifestPath)).version, version);
+  assert.equal((await json(path.join(copy, ".claude-plugin/plugin.json"))).version, version);
   assert.deepEqual((await json(manifestPath)).extensions["com.openai"].publication.countries, ["KR", "US"]);
   assert.deepEqual((await json(manifestPath)).extensions["com.openai"].publication.translations, manifest.extensions["com.openai"].publication.translations);
   assert.equal((await json(path.join(copy, "package-lock.json"))).packages[""].version, version);
   assert.ok((await readFile(path.join(copy, "skills/qamap-pr-qa/SKILL.md"), "utf8")).includes(`@ivorycanvas/qamap@${version}`));
-  assert.equal((await json(path.join(copy, "plugins/claude/.claude-plugin/plugin.json"))).version, nextVersion);
+  assert.equal((await json(path.join(copy, "plugins/claude/.claude-plugin/plugin.json"))).version, version);
   const claudeSkill = await readFile(path.join(copy, "plugins/claude/skills/qamap-pr-qa/SKILL.md"), "utf8");
   assert.ok(claudeSkill.includes(`@ivorycanvas/qamap@${version}`));
   assert.doesNotMatch(claudeSkill, /references\/advanced-workflow/);
-  assert.ok((await readFile(path.join(copy, "plugins/claude/README.md"), "utf8")).includes(`Claude plugin version: **${nextVersion}**`));
+  assert.ok((await readFile(path.join(copy, "plugins/claude/README.md"), "utf8")).includes(`Claude plugin version: **${version}**`));
   assert.ok((await readFile(path.join(copy, "docs/ko/claude-code.md"), "utf8")).includes(`@ivorycanvas/qamap@${version}`));
   assert.equal((await readFile(path.join(copy, "CHANGELOG.md"), "utf8")).split(`## ${version} -`).length, 2);
   assert.deepEqual(await readFile(path.join(copy, "docs/releases/0.5.2.md")), history);
-  await assert.rejects(prepareRelease(copy, nextVersion, preparedOn, undefined, { channels: ["npm", "openai"] }), /ENOENT/);
+  await assert.rejects(prepareRelease(copy, nextVersion, preparedOn, undefined, { channels: all }), /ENOENT/);
   assert.equal((await json(path.join(copy, "package.json"))).version, version);
   await writeNotes(nextVersion);
-  await assert.rejects(prepareRelease(copy, undefined, preparedOn, undefined, { channels: ["claude"] }), /--claude-version/);
-  await assert.rejects(prepareRelease(copy, nextVersion, preparedOn, undefined, { channels: ["npm"] }), /select both/);
-  const nativeOnly = await prepareRelease(copy, undefined, preparedOn, nativeVersion, { channels: ["claude"] });
-  assert.deepEqual(nativeOnly.files.map(item => item.path).sort(), ["plugins/claude/.claude-plugin/plugin.json", "plugins/claude/README.md"]);
+  for (const channels of [["npm"], ["npm", "openai"], ["npm", "claude"], ["openai", "claude"], ["claude"]]) {
+    await assert.rejects(prepareRelease(copy, nextVersion, preparedOn, undefined, { channels }), /Select npm,openai,claude/);
+  }
+  await assert.rejects(prepareRelease(copy, undefined, preparedOn, nextVersion, { channels: ["claude"] }), /must match the shared/);
+  const nativeOnly = await prepareRelease(copy, undefined, preparedOn, version, { channels: ["claude"] });
+  assert.deepEqual(nativeOnly.files, []);
   const notesPath = versionNotes(version);
   const notesBefore = await readFile(notesPath, "utf8");
   await writeFile(notesPath, notesBefore + "\nChanged after preview.\n");
-  await assert.rejects(prepareRelease(copy, undefined, preparedOn, nativeVersion,
+  await assert.rejects(prepareRelease(copy, undefined, preparedOn, version,
     { channels: ["claude"], apply: true, expectedPlan: nativeOnly.planSha256 }), /preview again/);
   await writeFile(notesPath, notesBefore);
-  await apply(undefined, preparedOn, nativeVersion, ["claude"]);
+  await apply(undefined, preparedOn, undefined, ["claude"]);
   assert.equal((await json(path.join(copy, "package.json"))).version, version);
-  assert.equal((await json(path.join(copy, "plugins/claude/.claude-plugin/plugin.json"))).version, nativeVersion);
+  assert.equal((await json(path.join(copy, "plugins/claude/.claude-plugin/plugin.json"))).version, version);
   const preservedManifest = await readFile(manifestPath);
   const aliasTarget = path.join(copy, "unselected-manifest.json");
   await writeFile(aliasTarget, preservedManifest);
   await rm(manifestPath);
   await symlink(aliasTarget, manifestPath);
-  await assert.rejects(prepareRelease(copy, undefined, preparedOn, rejectedVersion, { channels: ["claude"] }), /symbolic link/);
+  await assert.rejects(prepareRelease(copy, undefined, preparedOn, version, { channels: ["claude"] }), /symbolic link/);
   assert.deepEqual(await readFile(aliasTarget), preservedManifest);
   await rm(manifestPath);
   await writeFile(manifestPath, preservedManifest);
@@ -162,9 +168,9 @@ test("release preparation aligns current pins, preserves history and can be repe
   git("add", "-A");
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "core.hooksPath=/dev/null", "commit", "-m", "fixture baseline");
   await writeFile(path.join(copy, "unreviewed-source.txt"), "Local edit after the source baseline\n");
-  const dirtyPlan = await prepareRelease(copy, undefined, preparedOn, rejectedVersion, { channels: ["claude"] });
+  const dirtyPlan = await prepareRelease(copy, undefined, preparedOn, version, { channels: ["claude"] });
   assert.equal(dirtyPlan.sourceDirty, true);
-  await assert.rejects(prepareRelease(copy, undefined, preparedOn, rejectedVersion,
+  await assert.rejects(prepareRelease(copy, undefined, preparedOn, version,
     { channels: ["claude"], apply: true, expectedPlan: dirtyPlan.planSha256 }), /Commit or isolate/);
-  assert.equal((await json(path.join(copy, "plugins/claude/.claude-plugin/plugin.json"))).version, nativeVersion);
+  assert.equal((await json(path.join(copy, "plugins/claude/.claude-plugin/plugin.json"))).version, version);
 });

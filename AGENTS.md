@@ -8,6 +8,8 @@ These instructions apply to the whole repository.
 - Prefer zero-runtime-dependency implementations unless a dependency removes meaningful complexity.
 - Do not commit generated output from `dist/`, coverage, local reports, or environment files.
 - Never create or suggest branches with a `codex/` prefix. Use `feat/`, `fix/`, `refactor/`, `style/`, `hotfix/`, `chore/`, or `docs/`.
+- Change the version or create a release tag only when the maintainer explicitly requests it. Use one version for npm, OpenAI and Claude, including policy fixes.
+- Keep features and performance aligned across channels. Limit and document any differences required by directory policy.
 
 ## Validation
 

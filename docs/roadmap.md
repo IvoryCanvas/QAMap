@@ -73,8 +73,8 @@ requires quality evidence, not implementation volume.
 
 Claude Code publication was confirmed in the management portal on 2026-10-02.
 [Claude setup](claude-code.md) explains installation; publication alone does not
-establish successful use on every machine. npm, OpenAI and Claude versions
-remain independent.
+establish successful use on every machine. npm, OpenAI and Claude share a
+release version. Their publication dates can differ.
 
 #### Delivery Status
 

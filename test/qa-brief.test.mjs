@@ -642,6 +642,32 @@ test("qa brief can stream evidence without writing its report", async () => {
     /--no-report cannot be combined with --output/);
 });
 
+test("Claude review keeps the same evidence without leaving reports or either index cache", async () => {
+  const { root, directory, env } = await repository({
+    "src/limit.mjs": "export const limit = value => Math.max(0, value);\n",
+    "src/user.mjs": "import { limit } from './limit.mjs';\nexport const useLimit = value => limit(value);\n",
+  }, { "src/limit.mjs": "export const limit = value => value;\n" });
+  const home = path.join(directory, "home");
+  const tmp = path.join(directory, "tmp");
+  await fs.mkdir(home);
+  await fs.mkdir(tmp);
+  const isolated = { ...env, HOME: home, USERPROFILE: home, TMPDIR: tmp, TEMP: tmp, TMP: tmp,
+    CLAUDE_CONFIG_DIR: "", CODEX_HOME: "", QAMAP_REPOSITORY_CACHE: "", QAMAP_IMPORT_CACHE: "" };
+  const options = { cwd: root, env: { ...isolated, QAMAP_REPOSITORY_CACHE: "off", QAMAP_IMPORT_CACHE: "off" } };
+  const run = async (...args) => (await exec(process.execPath, [cli, "qa", "brief", ...args], options)).stdout;
+  assert.match(await run("--require-consent", "--no-report"), /^QAMap did not run/);
+  const once = await run("--no-report");
+  assert.match(once, /Math\.max/);
+  assert.match(once, /src\/user\.mjs/);
+  await exec(process.execPath, [cli, "consent", "grant", root], options);
+  assert.equal(await run("--require-consent", "--no-report"), once);
+  assert.ok(!(await fs.readdir(home)).includes("QAMap-reports"));
+  assert.deepEqual((await fs.readdir(tmp)).filter(name => /^qamap-(repository|import)-index-/.test(name)), []);
+  const normal = await exec(process.execPath, [cli, "qa", "brief", "--require-consent"], { cwd: root, env: isolated });
+  assert.equal(normal.stdout, once);
+  assert.ok((await fs.readdir(home)).includes("QAMap-reports"));
+});
+
 test("qa brief keeps every removed line when a file exceeds its line cap and folds added runs instead", async () => {
   const before = Array.from({ length: 120 }, (_, line) => `  const a${line} = input.a${line};`);
   before.splice(100, 0, '  const label = includeChildren ? "Export" : "Download";');

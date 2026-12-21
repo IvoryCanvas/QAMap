@@ -60,10 +60,10 @@ qamap --version
 기본 명령은 분석 전에 저장된 동의를 확인합니다.
 
 ```sh
-qamap qa brief --require-consent
+QAMAP_REPOSITORY_CACHE=off QAMAP_IMPORT_CACHE=off qamap qa brief --require-consent --no-report
 ```
 
-이번만 사용하겠다고 명시적으로 동의하면 스킬이 해당 옵션을 빼고 실행할 수
+이번만 사용하겠다고 명시적으로 동의하면 스킬이 `--require-consent`만 빼고 실행할 수
 있습니다. 계속 사용할지 직접 설정하려면 필요한 범위와 작업에 맞는 명령을
 하나 선택하세요. 아래의 모든 줄을 설치 순서처럼 실행하지는 않습니다.
 
@@ -105,10 +105,11 @@ Claude가 스킬을 읽고 실행을 요청하거나 결과를 해석할 때는 
 모든 버그 발견을 보장하는 기능은 아닙니다.
 [실측과 한계](../release-validation.md)는 플러그인 승인과 별개의 검증입니다.
 
-전체 보고서는 기본적으로 `~/QAMap-reports/qa-*`에 저장됩니다. 비공개 코드나
-저장소에 이미 있는 개인정보가 포함될 수 있으므로 보관과 공유 여부를 직접
-관리하세요. 보고서 저장은 테스트 통과를 의미하지 않습니다.
+Claude 플러그인은 매번 보고서 저장과 두 가지 인덱스 캐시를 끄고 브리프를 Claude에
+전달합니다. CLI를 따로 실행하면 기본적으로 `~/QAMap-reports/qa-*`에 보고서가
+저장됩니다. 브리프와 보고서에는 저장소의 비공개 코드나 개인정보가 포함될 수 있습니다.
 
-npm, OpenAI와 Claude 디렉터리 버전은 각각 업데이트됩니다. 플러그인을
+npm, OpenAI, Claude는 같은 릴리스에 동일한 버전을 사용합니다. 채널별 심사와
+게시 시점은 다를 수 있습니다. 플러그인을
 업데이트한 뒤에는 요구하는 CLI 버전도 확인하세요. 관리자의 업데이트 절차는
 [Claude 제출 안내](../claude-plugin-submission.md)에 정리되어 있습니다.
