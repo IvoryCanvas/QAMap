@@ -8,6 +8,23 @@ command execution, automation drafts, or manifest repair. The main skill's conse
 rules still apply. Do not run a second analysis just to interpret an already
 completed brief or handoff.
 
+## Running Requested Tests
+
+An explicit request to run project tests supplies user authorization for that
+scope. Apply any host requirements before execution. An authoring request by
+itself covers test edits.
+
+Use the established focused repository command when it covers the tests the
+user asked to run. Verify the working directory and that it contains the
+reviewed code and any test edits. If using `qamap qa run`, confirm its selected
+repository command covers those tests. Use the same comparison base and include
+`--include-working-tree` when the authored tests are uncommitted. `qa run`
+executes one selected existing command and returns its receipt.
+
+Report the command and observed result. If a required runner or command is
+missing, report the blocker and leave the tests `not-run`. Use a new fixture,
+runner setup, or broader command only when it falls within the authorized task.
+
 ## Saved JSON Handoff
 
 `qamap qa report . --base <base> --head HEAD --handoff` returns the versioned

@@ -245,6 +245,36 @@ A setup failure, missing browser, or unrelated crash cannot satisfy a contract b
 
 This command installs dependencies and executes **only the small public fixture committed under `test/benchmarks/`**. It never executes a private benchmark target or a user's repository, and it deletes its temporary working copy unless `--keep` is explicitly passed to the underlying script for debugging.
 
+## Validate the full PR QA workflow
+
+The end-to-end goal is for a coding agent to use fewer tokens to understand a
+PR, verify the affected behavior, report the result and write useful tests. For
+a task that includes authoring, use the same request and deliverables in both
+arms. The portable [agent skill](agent-skill.md#ask-for-test-code) supports
+explicit test-authoring requests. The review-host results above measure static
+review. The execution benchmark measures QAMap-generated test artifacts.
+
+1. Start with one public PR and freeze its base and head, the intended behavior,
+   and the evidence used to judge the answers. Give each arm a fresh checkout.
+   Require an actionable QA report and a focused test in the repository's
+   existing framework. Arm-specific instructions only determine QAMap use.
+2. Verify the report against the diff and existing assertions. Record material
+   omissions, unsupported findings, and any behavior the existing tests already
+   exercise. Verify the authored test separately by executing its identical
+   bytes on the fixed and regressed trees. Require an assertion failure or
+   specific runtime error that demonstrates the target regression. Restore the
+   fixed tree and confirm the same test passes again. Apply this check to both
+   arms.
+3. For a token comparison, pin model and reasoning settings and collect complete
+   usage across review, authoring and any requested execution by the agent.
+   Keep independent grading outside that usage. Report actual elapsed time,
+   valid test outcomes, and complete paired usage. Use each host's cache
+   accounting and leave incomplete pairs unmeasured.
+4. Repeat on new public PRs before using the result to guide the next patch.
+   Include cases with existing coverage, cases needing a new regression test,
+   and behavior-preserving controls. Prioritize recurring gaps in the QA report
+   or test over a single case's token count.
+
 ## Expectations
 
 Each target can declare:
