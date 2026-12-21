@@ -3,6 +3,18 @@ import ts from "typescript";
 export interface BriefSnapshot { source: ts.SourceFile; checker: ts.TypeChecker }
 export interface BriefHunk { newStart: number; newCount: number; lines: string[] }
 
+export function hasPlainParameters(fn: ts.FunctionDeclaration): boolean {
+  const names = new Set<string>();
+  for (const parameter of fn.parameters) {
+    if (!ts.isIdentifier(parameter.name) || parameter.name.text === "this" || names.has(parameter.name.text)
+      || parameter.initializer || parameter.dotDotDotToken) return false;
+    names.add(parameter.name.text);
+  }
+  // The binder can still associate references with a parameter that a hoisted
+  // function declaration replaces at runtime.
+  return !fn.body?.statements.some(statement => ts.isFunctionDeclaration(statement) && statement.name && names.has(statement.name.text));
+}
+
 export function bindBriefSource(file: string, head: string[]): BriefSnapshot | undefined {
   const filename = `/${file}`, text = head.join("\n");
   const source = ts.createSourceFile(filename, text, ts.ScriptTarget.Latest, true);

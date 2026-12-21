@@ -32,6 +32,26 @@ test("moving an unchanged guard inside its named owner does not claim its condit
   assert.deepEqual(questions(base, head), []);
 });
 
+test("extracting a fresh length constant before the first guard leaves it equivalent", () => {
+  const base = "export function retryDelay(attempt, delays) {\n  if (attempt >= delays.length) return null;\n  return delays[attempt];\n}";
+  const extract = (expression, exit = "null") => base.replace("if (attempt >= delays.length) return null;",
+    `const threshold = delays.length;\n  if (attempt ${expression}) return ${exit};`);
+  assert.deepEqual(questions(base, extract(">= threshold")), []);
+  assert.deepEqual(questions(base.replaceAll("\n", " "), extract(">= threshold")), []);
+  assert.equal(questions(base, extract(">= threshold", "0")).length, 1);
+  assert.equal(questions(base, extract("> threshold")).length, 1);
+  assert.equal(questions(base, extract(">= threshold").replace("= delays.length", "= delays.length + 1")).length, 1);
+
+  const outerBinding = (code) => "const threshold = 0;\n" + code.replace("return delays[attempt];", "return threshold;");
+  assert.equal(questions(outerBinding(base), outerBinding(extract(">= threshold"))).length, 1);
+});
+
+test("a getter can still change a captured parameter before a moved guard reads it", () => {
+  const base = "export function retryDelay(attempt, delays) {\n  delays.onRead = () => { attempt = 0; };\n  if (attempt >= delays.length) return null;\n  return delays[attempt];\n}";
+  const head = base.replace("if (attempt >= delays.length)", "const threshold = delays.length;\n  if (attempt >= threshold)");
+  assert.equal(questions(base, head).length, 1);
+});
+
 test("a same-text guard in a different function cannot cancel a removed guard", () => {
   const base = "function allowance(value) { if (value < 0) return 0; return value; }\nfunction label(value) { return value; }";
   const head = "function allowance(value) { return value; }\nfunction label(value) { if (value < 0) return 0; return value; }";
