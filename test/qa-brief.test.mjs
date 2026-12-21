@@ -180,6 +180,138 @@ test("qa brief prints repeated change shapes once with every value", async () =>
   assert.ok(Buffer.byteLength(output) < 4000);
 });
 
+test("sparse committed additions point to omitted head context and retain full control-flow context", async () => {
+  const source = [
+    "export function observe(target, enabled) {",
+    "  /*",
+    "\\:\\:\\:",
+    "  */",
+    ...Array.from({ length: 24 }, (_, index) => `  // prelude ${index} with unchanged details for later review`),
+    "  if (enabled) {",
+    "    target.enable();",
+    "  }",
+    ...Array.from({ length: 38 }, (_, index) => `  // suffix ${index} with unchanged details for later review`),
+    "  return target;",
+    "}",
+    "",
+  ].join("\n");
+  const added = "    target.record();";
+  const earlyExit = "    if (target.closed) return target;";
+  const withLine = (line) => source.replace("    target.enable();", `    target.enable();\n${line}`);
+  const sparseFile = "src/sparse's.mjs";
+  const riskyFile = "src/risky.mjs";
+  const convertedFile = "src/transformed.mjs";
+  const changedSource = withLine(added);
+  const { root, git, env } = await repository({
+    [sparseFile]: source, [riskyFile]: source, [convertedFile]: source,
+    ".gitattributes": `${convertedFile} diff=fixture\n`,
+  }, { [sparseFile]: changedSource, [riskyFile]: withLine(earlyExit), [convertedFile]: changedSource });
+  await git("config", "diff.fixture.textconv", "sed s/prelude/converted/");
+  const output = await brief(root);
+  const risky = output.slice(output.indexOf(`### ${riskyFile}`), output.indexOf(`### ${sparseFile}`));
+  const sparse = output.slice(output.indexOf(`### ${sparseFile}`), output.indexOf(`### ${convertedFile}`));
+  const converted = output.slice(output.indexOf(`### ${convertedFile}`));
+  const addedLine = changedSource.split("\n").indexOf(added) + 1;
+  const firstOmittedEnd = addedLine - 9;
+  const lastOmittedStart = addedLine + 9;
+  const lastLine = changedSource.split("\n").length - 1;
+  const head = (await git("rev-parse", "HEAD")).stdout.trim();
+  const command = /^  Read omitted context with: (.+)$/m.exec(sparse)?.[1];
+  assert.ok(command, "sparse source needs exact context recovery");
+  assert.match(sparse, new RegExp(`Unchanged head context omitted at lines 1-${firstOmittedEnd}, ${lastOmittedStart}-${lastLine}\\.`));
+  assert.ok(sparse.includes(`+${addedLine}|${added}`));
+  assert.doesNotMatch(sparse, /prelude 0 with unchanged|suffix 37 with unchanged/);
+  assert.ok(command.includes(head + ":src/sparse"));
+  const recovered = await exec("sh", ["-c", command], { cwd: root, env });
+  assert.ok(recovered.stdout.split("\n").includes("\\:\\:\\:"));
+  assert.match(recovered.stdout, /prelude 0 with unchanged/);
+  assert.match(recovered.stdout, /suffix 37 with unchanged/);
+  assert.doesNotMatch(recovered.stdout, /target\.record\(\)/);
+  assert.ok(risky.includes(`+${addedLine}|${earlyExit}`));
+  assert.match(risky, /prelude 0 with unchanged/);
+  assert.match(risky, /suffix 37 with unchanged/);
+  assert.doesNotMatch(risky, /Read omitted context with/);
+  assert.match(converted, /converted 0 with unchanged/);
+  assert.doesNotMatch(converted, /Read omitted context with/);
+  const coverage = output.split("\n").find(line => line.includes("Full head source shown:"));
+  assert.ok(coverage?.includes(riskyFile));
+  assert.ok(!coverage.includes(sparseFile) && !coverage.includes(convertedFile));
+});
+
+test("qa brief compacts static fixture rows and links the tests that consume them", async () => {
+  const cjsFixture = "test/fixtures/labels.js";
+  const esmFixture = "test/fixtures/colors.mjs";
+  const executable = "test/fixtures/ordinary.test.cjs";
+  const small = "test/fixtures/small.js";
+  const declarations = [
+    "const test = require('node:test');",
+    "const assert = require('node:assert/strict');",
+  ];
+  const rows = (label, count) => Array.from({ length: count }, (_, index) =>
+    `  ['${label} ${index} has a stable input description for this fixture', ${index}],`);
+  const fixture = (declaration, entries, prelude = []) => [...prelude, `${declaration} [`, ...entries, '];', ''].join("\n");
+  const labels = rows("label", 100), colors = rows("color", 100), checks = rows("ordinary check", 100);
+  const labelPatch = "  ['label with empty input', 0],";
+  const colorPatch = "  ['color with an unsupported value', -1],";
+  const { root } = await repository({
+    [cjsFixture]: fixture("module.exports =", labels),
+    [esmFixture]: fixture("export default", colors),
+    [executable]: fixture("module.exports =", checks, [...declarations, "test('ordinary assertion', () => assert.equal(1, 1));"]),
+    [small]: fixture("module.exports =", rows("small label", 4)),
+    "test/other/labels.js": fixture("module.exports =", rows("unrelated label", 2)),
+    "test/labels.test.cjs": [...declarations, "const records = require('./fixtures/labels.js');",
+      "const recordCount = records.length;", "for (const [label, expected] of records) {",
+      "  test(label, () => assert.ok(Number(expected) < recordCount));", "}", ""].join("\n"),
+    "test/colors.test.mjs": ["import test from 'node:test';", "import assert from 'node:assert/strict';",
+      "import specimens from './fixtures/colors.mjs';",
+      "for (const [label, expected] of specimens) test(label, () => assert.equal(expected, Number(expected)));", ""].join("\n"),
+    "test/unrelated-labels.test.cjs": [...declarations, "const records = require('./other/labels.js');",
+      "// require('./fixtures/labels.js') would read a different module.",
+      "for (const [label, expected] of records) test(label, () => assert.equal(expected, Number(expected)));", ""].join("\n"),
+  }, {
+    [cjsFixture]: fixture("module.exports =", [...labels.slice(0, 50), labelPatch, ...labels.slice(51)]),
+    [esmFixture]: fixture("export default", [...colors.slice(0, 50), colorPatch, ...colors.slice(50)]),
+    [executable]: fixture("module.exports =", [...checks.slice(0, 50), labelPatch, ...checks.slice(51)],
+      [...declarations, "test('ordinary assertion', () => assert.equal(1, 1));"]),
+    [small]: fixture("module.exports =", [...rows("small label", 4), labelPatch]),
+  });
+  const output = await brief(root);
+  const fileBlock = (file) => {
+    const block = output.split("\n### ").find((item) => item.startsWith(`${file} (`));
+    assert.ok(block, `missing ${file} in brief\n${output}`);
+    return block.split("\n== ")[0];
+  };
+  const cjs = fileBlock(cjsFixture), esm = fileBlock(esmFixture);
+  for (const [block, label] of [[cjs, "label"], [esm, "color"]]) {
+    assert.match(block, /(?:unchanged.*omitted|omitted.*unchanged)/i);
+    assert.doesNotMatch(block, new RegExp(`${label} (?:0|99) has a stable input description`));
+    assert.match(block, /Fixture consumers \(static references\):/);
+  }
+  assert.ok(cjs.includes(`-52|${labels[50]}`));
+  assert.ok(cjs.includes(`+52|${labelPatch}`));
+  assert.ok(esm.includes(`+52|${colorPatch}`));
+  assert.match(cjs, /test\/labels\.test\.cjs:5 \(import at line 3\)\| for .+\n\s+6\| test\(label, \(\) => assert\.ok\(Number\(expected\) < recordCount\)\);/);
+  assert.match(esm, /test\/colors\.test\.mjs:4\b/);
+  assert.doesNotMatch(output, /test\/unrelated-labels\.test\.cjs:/);
+  const ordinary = fileBlock(executable), smallFixture = fileBlock(small);
+  assert.match(ordinary, /ordinary assertion/);
+  assert.match(ordinary, /ordinary check 0 has a stable input description/);
+  assert.match(smallFixture, /small label 0 has a stable input description/);
+  assert.doesNotMatch(ordinary, /(?:unchanged.*omitted|omitted.*unchanged)/i);
+  assert.doesNotMatch(smallFixture, /(?:unchanged.*omitted|omitted.*unchanged)/i);
+});
+
+test("qa brief does not link a changed TypeScript fixture to a competing extensionless CommonJS import", async () => {
+  const { root } = await repository({
+    "test/fixtures/values.js": "module.exports = [1];\n",
+    "test/fixtures/values.ts": "module.exports = [2];\n",
+    "test/values.test.cjs": "const values = require('./fixtures/values');\nfor (const value of values) check(value);\n",
+  }, { "test/fixtures/values.ts": "module.exports = [3];\n" });
+  const output = await brief(root);
+  assert.match(output, /\+1\|module\.exports = \[3\];/);
+  assert.doesNotMatch(output, /test\/values\.test\.cjs:2\b/);
+});
+
 test("qa brief lists everything it omits when the byte limit is reached", async () => {
   const base = {}, head = {};
   for (let i = 0; i < 12; i++) {
@@ -197,6 +329,43 @@ test("qa brief lists everything it omits when the byte limit is reached", async 
   for (let i = 0; i < 12; i++) assert.ok(output.includes(`### src/module${i}.mjs`) || hiddenFiles.includes(`src/module${i}.mjs`), `module${i} is neither shown nor named`);
   assert.match(output, /- Show them with: git diff main\.\.\.HEAD -- (?:'src\/module\d+\.mjs' ?)+\n|- Show them with: git diff main\.\.\.HEAD -- <file>\n/);
   await assert.rejects(brief(root, ["--max-bytes", "100"]), /--max-bytes must be an integer of at least 4000/);
+});
+
+test("qa brief keeps both changed assertions from one test under byte pressure", async () => {
+  const testFile = "test/labels.test.mjs";
+  const assertions = [
+    "  assert.equal(labels[0], 'alpha');",
+    "  assert.equal(labels.at(-1), 'omega');",
+  ];
+  const testLines = [
+    "import assert from 'node:assert/strict';",
+    "import test from 'node:test';",
+    "import { normalizeLabel } from '../src/labels.mjs';",
+    "test('normalizes the first and last labels', () => {",
+    "  const input = [",
+    "    ' ALPHA ',",
+    ...Array.from({ length: 96 }, (_, index) => `    'Additional label ${index} preserves the order of this input list',`),
+    "    ' OMEGA ',",
+    "  ];",
+    "  const labels = input.map(normalizeLabel);",
+    ...assertions,
+    "});",
+    "",
+  ];
+  const maxBytes = 4000;
+  const changedTest = testLines.join("\n");
+  assert.ok(Buffer.byteLength(changedTest) > maxBytes, "the full test cannot fit in the brief");
+  const { root } = await repository({
+    "src/labels.mjs": "export function normalizeLabel(label) { return label.trim().toLowerCase(); }\n",
+  }, { [testFile]: changedTest });
+  const output = await brief(root, ["--max-bytes", String(maxBytes)]);
+  assert.ok(Buffer.byteLength(output) <= maxBytes);
+
+  const rows = output.split("\n");
+  for (const assertion of assertions) {
+    const line = testLines.indexOf(assertion) + 1;
+    assert.ok(rows.includes(`+${line}|${assertion}`), `missing assertion from ${testFile}:${line}\n${output}`);
+  }
 });
 
 test("brief reference overflow keeps direct tests, callers and caller tests at their matched lines", async () => {
@@ -227,6 +396,40 @@ test("brief reference overflow keeps direct tests, callers and caller tests at t
   assert.match(output, new RegExp(`4 tests of omitted callers at test/consumers\\.test\\.mjs:${line(callerTests, "consumer17(0)")}`));
   assert.doesNotMatch(output, /src\/unrelated\.mjs:/);
   assert.ok(Buffer.byteLength(output) <= 24000);
+});
+
+test("long overflow test lists group only unchanged locations within the same file", async () => {
+  const source = "export function remaining(value) {\n  return Math.max(0, value);\n}\n";
+  const cases = (start, count) => "import test from 'node:test';\nimport assert from 'node:assert/strict';\n"
+    + "import { remaining } from '../src/capacity.mjs';\n"
+    + Array.from({ length: count }, (_, index) => {
+      const value = start + index;
+      return `test('case ${value}', () => {\n  assert.equal(remaining(${value}), ${value});\n});\n`;
+    }).join("");
+  const paths = ["test/a-capacity.test.mjs", "test/b-capacity.test.mjs", "test/c-capacity.test.mjs"];
+  const first = cases(0, 23);
+  const second = cases(50, 5);
+  const third = cases(60, 2);
+  const changed = first.replace("remaining(17)", "remaining(117)");
+  const { root } = await repository({
+    "src/capacity.mjs": source, [paths[0]]: first, [paths[1]]: second, [paths[2]]: third,
+  }, {
+    "src/capacity.mjs": source.replace("Math.max(0, value)", "value"), [paths[0]]: changed,
+  });
+  const output = await brief(root);
+  const line = (text, value) => text.split("\n").findIndex(row => row.includes(`remaining(${value})`)) + 1;
+  const group = (file, text, start) =>
+    `${file} (lines ${Array.from({ length: 5 }, (_, index) => line(text, start + index)).join(", ")})`;
+  const expected = [
+    group(paths[0], changed, 12),
+    `${paths[0]}:${line(changed, 117)} (changed)`,
+    group(paths[0], changed, 18),
+    group(paths[1], second, 50),
+    `${paths[2]}:${line(third, 60)}`,
+    `${paths[2]}:${line(third, 61)}`,
+  ];
+  assert.equal(output.split("\n").find(row => row.includes("more tests at")),
+    `    ... 18 more tests at ${expected.join(", ")}`);
 });
 
 test("brief reference overflow preserves Python test and caller coordinates without changed markers", async () => {
@@ -1023,4 +1226,35 @@ test("qa brief attributes AVA async assertions to the callback of an imported ru
   assert.match(output, /^    test\.js:17$/m);
   assert.doesNotMatch(output, /^    test\.js:\d+ "(?:previous test|shadowed runner|one-line neighbor|extra argument)"$/m);
   assert.doesNotMatch(output, /unrelated check/);
+});
+
+test("JS and TS data rows do not signal control flow or hide executable changes", async () => {
+  const { changeSignals } = await import("../dist/qa-brief.js");
+  const signals = (path, lines) => changeSignals({ path, hunks: { minimal: [
+    { header: "@@", oldStart: 10, newStart: 20, newCount: lines.filter(line => line.startsWith("+")).length, lines },
+  ] } }) ?? "";
+  for (const path of ["tokens.js", "tokens.ts", "tokens.mjs", "tokens.cts", "tokens.tsx"]) {
+    const rows = ['  "catch",', "  'throw', // keyword", '  "escaped \\"throw\\"",', '  `throw`'];
+    for (const sign of ["+", "-"]) {
+      assert.doesNotMatch(signals(path, rows.map(row => sign + row)), /error handling|throw or error exit/);
+    }
+    const code = signals(path, ['+  "catch",', '+  } catch (cause) {', '+    throw new RangeError("invalid");']);
+    assert.match(code, /adds error handling at 21;/);
+    assert.match(code, /adds a throw or error exit at 22 \(RangeError\)/);
+    assert.match(signals(path, ['+promise["catch"](handle);']), /adds error handling at 20/);
+    assert.match(signals(path, ['+`${(() => { throw new Error(); })()}`,']), /adds a throw or error exit at 20/);
+    assert.match(signals(path, ['-  "throw",', '-  throw new Error("missing");']), /removes a throw or error exit at base 11/);
+  }
+  assert.match(signals("unchanged.py", ["+  'throw',"]), /adds a throw or error exit at 20/);
+});
+
+test("new keyword strings do not give their containing function a new throw path", async () => {
+  const base = "export function keywords() {\n  return [\n    'other',\n  ];\n}\n";
+  const { root } = await repository({
+    "src/labels.js": base,
+    "src/view.js": "import { keywords } from './labels.js';\nexport function showLabels() { return keywords(); }\n",
+  }, { "src/labels.js": base.replace("    'other',", "    'other',\n    'throw',\n    'catch',") });
+  const output = await brief(root);
+  assert.match(output, /\+4\|    'throw',/);
+  assert.doesNotMatch(output, /adds error handling|adds a throw or error exit|keywords: callers \(now throws/);
 });

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { buildAgentQaSection } from "../dist/agent-instructions.js";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
@@ -46,7 +47,33 @@ test("native agent plugin manifests expose one shared QAMap skill", async () => 
   assert.match(reference, /execution\.gitState/);
   // Packaging checks preserve the stated boundaries, not proof of host behavior.
   assert.match(skill, /qamap qa brief/);
-  assert.match(skill, /Use the brief as your map, not your limit/);
+  const claudeSkill = await readFile(path.join(repositoryRoot, "plugins/claude/skills/qamap-pr-qa/SKILL.md"), "utf8");
+  const readStep = text => text.split("\n2. ")[1].split("\n3. ")[0].replace(/\s+/g, " ").trim();
+  const guidance = readStep(skill);
+  const authoring = "When asked to author tests, cover the intended change and a compatible case as well as any new regression.";
+  assert.ok(guidance.includes(authoring));
+  assert.equal(readStep(claudeSkill), guidance.replace(authoring + " ", ""));
+  assert.doesNotMatch(claudeSkill, /When asked to author tests/);
+  assert.match(claudeSkill, /edits and automation are outside this plugin's scope/);
+  const scopes = "Use base coordinates for deletions. For other lines, cite the selected head or the working tree when reviewing uncommitted changes.";
+  for (const text of [skill, claudeSkill]) assert.ok(text.replace(/\s+/g, " ").includes(scopes));
+  assert.match(guidance, /Reuse exact HEAD lines for citations/);
+  assert.match(guidance, /When full head source is shown, review it in place/);
+  assert.match(guidance, /Limit searches to relevant paths and matching lines/);
+  assert.match(guidance, /Group missing context, callers and test APIs/);
+  assert.match(guidance, /even in partial files/);
+  assert.match(guidance, /one bounded shell command when possible/);
+  assert.match(guidance, /git grep -n -E/);
+  assert.match(guidance, /Stop reading once/);
+  assert.match(guidance, /Reuse stated exports and package type unless resolution is unclear/);
+  assert.match(guidance, /explain in evaluation order/);
+  assert.match(guidance, /check only unresolved differences/);
+  assert.match(guidance, /Expand for omissions, inconsistent evidence or unresolved risks/);
+  for (const mode of ["ask", "report"]) {
+    const section = buildAgentQaSection("qamap", mode);
+    assert.ok(section.includes(guidance));
+    assert.ok(section.includes(scopes));
+  }
   assert.match(skill, /Reading a file at HEAD cannot show removed lines/);
   assert.match(skill, /Look for bugs before planning tests/);
   assert.match(skill, /Keep reads to these checks/);

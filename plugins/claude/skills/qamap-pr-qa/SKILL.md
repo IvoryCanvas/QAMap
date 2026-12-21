@@ -32,23 +32,35 @@ this plugin.
 
    The base is auto-selected. Add `--base <ref>` only for a known different PR
    base, and `--include-working-tree` only for requested uncommitted changes.
-2. Use the brief as your map, not your limit. It prints the changed hunks with a
-   few context lines, callers and tests matched by name, QAMap's QA focus,
-   unknowns, and what it could not fit. Do not re-run the whole diff or broad
-   searches for what it prints in full.
+   Use base coordinates for deletions. For other lines, cite the selected head
+   or the working tree when reviewing uncommitted changes.
+2. Use the numbered edits as the diff for the lines shown. Reuse exact HEAD
+   lines for citations. Review visible base and head lines in place, even in
+   partial files. When full head source is shown, review it in place. Reuse
+   stated exports and package type unless resolution is unclear. Group
+   missing context, callers and test APIs into one bounded shell command
+   when possible. Prefer git grep -n -E and short line ranges. Limit
+   searches to relevant paths and matching lines. Stop reading once
+   behavior, impact and test imports are supported. For compound conditions,
+   explain in evaluation order which inputs bypass checks, which checks are
+   required and when each fallback runs. For parallel implementations, check
+   only unresolved differences. Expand for omissions, inconsistent evidence
+   or unresolved risks. Reopen the full diff only when needed to resolve
+   them.
 3. Look for bugs before planning tests. Before concluding:
-   - Run the `git diff` command the brief gives for each file under "Not fully
-     shown". Reading a file at HEAD cannot show removed lines.
-   - Read the whole changed function once when the brief says lines between
-     its hunks are not shown, or when the change touches a guard, an early
+   - Recover missing changes under "Not fully shown" with a scoped `git diff`.
+     Reading a file at HEAD cannot show removed lines.
+   - Check the whole changed function once, reusing visible lines, when gaps in
+     its hunks could matter or the change touches a guard, an early
      return, error handling, a log level, a transaction or shared state.
    - For each removed or rewritten behavior, state the old behavior, the new
      one, and one concrete failure scenario. Examples: a retry after a partial
      failure, a concurrent request, a caller that does not handle a new error,
      or removed behavior that nothing replaces.
    - Check before you call something new, removed, worse, untested, unused or
-     fully updated. Use `git show <base>:<path>` for the old version, or one
-     repository-wide search.
+     fully updated. Start with the evidence shown. Use
+     `git show <base>:<path>` or search the selected revision for missing
+     evidence.
    - If an open question decides whether a finding is real (a crash, an error
      response, lost or duplicated data), settle it with a targeted read instead
      of leaving it unknown.
