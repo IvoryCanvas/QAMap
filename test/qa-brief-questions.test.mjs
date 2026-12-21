@@ -213,7 +213,11 @@ test("question detail shrinks before existing test references do", async t => {
     "src/capacity.mjs": original, "test/capacity.test.mjs": tests,
   }, { "src/capacity.mjs": original.replaceAll("Math.max(0, value)", "value") });
   assert.match(questions(output), /No test references collected for allowance/);
-  const maxBytes = Buffer.byteLength(output) - 200;
+  // The optional coverage note yields first. Then squeeze the actual review content.
+  const withoutNote = output.replace(/^Git diff .*All changed text lines shown.*\n/m, "");
+  assert.notEqual(withoutNote, output);
+  assert.equal(await buildQaBrief(result, { maxBytes: Buffer.byteLength(withoutNote) }), withoutNote);
+  const maxBytes = Buffer.byteLength(withoutNote) - 200;
   assert.ok(maxBytes >= 4_000, "fixture must exercise the byte limit above its minimum");
   const compact = await buildQaBrief(result, { maxBytes });
   assert.match(questions(compact), /1 open review question\(s\) omitted/);

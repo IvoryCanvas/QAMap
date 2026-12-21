@@ -38,10 +38,11 @@ Before treating the next public release as ready, the golden demo must satisfy t
 
 ## Current Source And Next Release
 
-Source metadata remains 0.5.3. The current source candidate adds empty-range
-working-tree guidance, aligned direct-package indexing, evidence-specific
-guard/error questions and guarded release preparation. These are source
-changes, not publication or release-readiness claims.
+The [0.5.5 patch candidate](releases/0.5.5.md) builds on 0.5.4. It focuses on
+test evidence under brief byte limits, equivalent guard rewrites, and test
+authoring grounded in the existing repository framework. Use the
+[release runbook](releasing.md) to validate the prepared package and each
+publication channel.
 
 The README now records actual `qa brief` output, with its regeneration script;
 the Korean adoption guide covers first use and optional team setup. A long-temp
@@ -117,6 +118,30 @@ New public reproductions must be neutral, never copied from private repositories
    single-run user-level arm scored 0.722 QA-plan coverage against the standalone
    mean of 0.731; earlier runs differed. Do not hide that variation behind an
    aggregate savings figure.
+
+#### Next Agent QA Benchmark
+
+1. Keep changed behavior, affected callers and relevant assertions visible in a
+   smaller `qa brief`. Rank these before repeated context. Check exact source
+   and assertion coordinates under byte pressure before spending model tokens.
+2. Measure open-ended QA on new public PR snapshots. Freeze the cases and rubric
+   in advance, and keep evaluator evidence and later fixes outside the review
+   checkout. Give both arms the same general QA request. Include verified
+   regressions, behavior-preserving controls and cross-package changes. Score
+   intent, impact, confirmed findings, unsupported claims and edge cases with
+   the arm hidden from the grader.
+3. Connect each authored test to an identified behavior. Run the same test
+   bytes on fixed, regressed and restored fixed snapshots for regression cases.
+   If one file covers both an intended fix and an introduced regression, record
+   each test's result on both revisions.
+   For behavior-preserving changes, check that the intended invariant holds on
+   both snapshots. Check reported outcomes against test receipts for the same
+   behavior. Keep guided QA results separate from open-ended discovery results.
+4. Report quality on all attempted arms. Compare actual host tokens and wall
+   time only for pairs with complete usage and matching quality requirements.
+   Report per-PR and aggregate results with repeated, alternated runs. Measure
+   static brief sizes and times separately. On larger repositories, break down
+   local time into indexing, reference search, and rendering to locate timeouts.
 
 These are follow-up targets, not completed fixes or a release-readiness claim.
 

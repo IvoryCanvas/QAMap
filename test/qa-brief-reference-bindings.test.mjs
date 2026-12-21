@@ -6,6 +6,7 @@ import path from "node:path";
 import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { collectBriefBindings } from "../dist/qa-brief-bindings.js";
 
 const exec = promisify(execFile);
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
@@ -255,3 +256,173 @@ for (const [name, declaration, assignment] of [
     assert.doesNotMatch(output, /src\/view\.ts:\d+/);
   });
 }
+
+test("a default object exposes its local shorthand to direct calls without creating named exports", async () => {
+  const core = source("const normalize = value => value.trim();", "export default { normalize, alias: normalize };");
+  const output = await brief({
+    "src/core.js": core,
+    "src/view.js": source("import text from './core.js';", "export function clean(value) { return text.normalize(value); }",
+      "export function shadow(text, value) { return text.normalize(value); }"),
+    "test/direct.test.js": source("import api from '../src/core.js';", "it('strips space', () => assert.equal(api.normalize(' x '), 'x'));"),
+    "test/other.test.js": source("import api from '../src/other.js';", "it('other', () => api.normalize('other'));"),
+    "src/other.js": core,
+    "test/wrong.test.js": source("import { normalize } from '../src/core.js';", "import * as helpers from '../src/core.js';",
+      "it('named', () => normalize('x'));", "it('namespace', () => helpers.normalize('x'));"),
+    "test/type.test.ts": source("import type text from '../src/core.js';", "it('type', () => text.normalize('x'));"),
+  }, { "src/core.js": core.replace("trim()", "trim().toLowerCase()") });
+  const section = block(output, "src/core.js");
+  assert.match(output, /Changed declarations with collected test references: 1\/1 /);
+  assert.match(section, /src\/view\.js:2 in clean\|/);
+  assert.match(section, /test\/direct\.test\.js:2/);
+  assert.doesNotMatch(section, /in shadow|"(?:other|named|namespace|type)"/);
+  assert.doesNotMatch(output, /No test references collected for normalize/);
+});
+
+test("ambiguous or overwritten default properties do not establish a test reference", async () => {
+  const base = {}, changes = {};
+  for (const [index, members] of ["normalize, ...rest", "normalize, ['normalize']: other", "normalize, normalize: other",
+    "normalize: other", "get normalize() { return other; }"].entries()) {
+    const file = `src/example${index}.js`;
+    base[file] = source("function normalize(value) { return value.trim(); }", `export default { ${members} };`);
+    changes[file] = base[file].replace("trim()", "trim().toLowerCase()");
+    base[`test/check${index}.test.js`] = source(`import text from '../${file}';`, "it('unverified', () => text.normalize('x'));");
+  }
+  const output = await brief(base, changes);
+  assert.match(output, /Changed declarations with collected test references: 0\/5 /);
+  assert.doesNotMatch(output, /"unverified"/);
+});
+
+test("changed member calls resolve only the unique default object definition", async () => {
+  const view = source("import text from './core';", "export function clean(value) { return value; }");
+  const change = { "src/view.ts": view.replace("return value;", "return text.normalize(value);") };
+  const files = { "src/core.ts": source("function normalize(value) { return value.trim(); }", "export default { normalize };"),
+    "src/view.ts": view };
+  assert.match(await brief(files, change), /calls text\.normalize: src\/core\.ts:1\| function normalize/);
+  const ambiguous = await brief({ ...files, "src/core.js": files["src/core.ts"] }, change);
+  assert.doesNotMatch(ambiguous, /calls text\.normalize: src\/core/);
+});
+
+test("generic callers link changed calls through a barrel without borrowing a neighboring test title", async () => {
+  const oldTests = source("var api = require('../src/index.js');", "it('old behavior', () => api.render('old'));");
+  const output = await brief({ "src/core.js": exported,
+    "src/view.js": source("import { normalize } from './core.js';", "const render = wrap(value => normalize(value));", "export default render;"),
+    "src/index.js": "export { default as render } from './view.js';\n",
+    "test/view.js": oldTests,
+  }, { "src/core.js": changedExport, "test/view.js": oldTests + source("(supported ? it : it.skip)(title, () => {",
+    "  assert.equal(api.render(' X '), 'x');", "  assert.equal(api.render('y'), api.render('Y'));", "});") });
+  const core = block(output, "src/core.js");
+  assert.match(output, /Changed declarations with collected test references: 1\/1 /);
+  assert.match(core, /src\/view\.js:2 in render\|/);
+  assert.match(core, /test\/view\.js:4 \(changed\)\n +4\| assert.equal\(api.render/);
+  assert.match(core, /5\| assert.equal\(api.render/);
+  assert.equal(core.match(/test\/view\.js:/g)?.length, 1);
+  assert.doesNotMatch(core, /old behavior|test\/view\.js:2/);
+});
+
+test("generic callers exclude unchanged calls, non-call uses, shadows and other exports", async () => {
+  const oldTests = source("import { render } from '../src/view';", "render('old');");
+  const output = await brief({ "src/core.ts": exported,
+    "src/view.ts": source("import { normalize } from './core';", "export function render(value) { return normalize(value); }"),
+    "src/other.ts": "export const render = value => value;\n",
+    "test/view.ts": oldTests,
+  }, { "src/core.ts": changedExport, "test/view.ts": oldTests + source("import * as other from '../src/other';",
+    "other.render('x');", "it('local', render => render('x'));", "assert.ok(render);", "render.call(null, 'x');",
+    "const text = \"render('x')\";") });
+  assert.match(output, /Changed declarations with collected test references: 0\/1 /);
+  assert.doesNotMatch(block(output, "src/core.ts"), /test\/view\.ts:/);
+});
+
+test("generic callers exclude type-only, reassigned and ambiguous imports", async () => {
+  const output = await brief({ "src/core.ts": exported,
+    "src/view.ts": source("import { normalize } from './core';", "export function render(value) { return normalize(value); }"),
+    "src/other.ts": "export const render = value => value;\n",
+    "src/index.ts": source("export * from './view';", "export * from './other';"),
+  }, { "src/core.ts": changedExport,
+    "test/type.ts": source("import type { render } from '../src/view';", "render('x');"),
+    "test/changed.js": source("var api = require('../src/view');", "api = fake;", "api.render('x');"),
+    "test/ambiguous.ts": source("import { render } from '../src/index';", "render('x');"),
+  });
+  assert.match(output, /Changed declarations with collected test references: 0\/1 /);
+});
+
+test("default member calls do not inherit a closed function or count unrelated object reads as caller tests", async () => {
+  const core = source("function normalize(value) { return value.trim(); }", "export default { normalize };");
+  const output = await brief({
+    "src/core.js": core,
+    "src/use.js": source("import api from './core.js';", "export default enabled && function (value) {",
+      "  function earlier() { return 0; }", "  return api.normalize(value);", "};"),
+    "src/config.js": source("import api from './core.js';", "export const settings = {",
+      "  clean(value) { return api.normalize(value); }", "};"),
+    "test/config.test.js": source("import { settings } from '../src/config.js';", "it('options', () => assert.ok(settings));"),
+  }, { "src/core.js": core.replace("trim()", "trim().toLowerCase()") });
+  const section = block(output, "src/core.js");
+  assert.match(section, /src\/use\.js:4\|/);
+  assert.doesNotMatch(section, /in earlier|test\/config\.test\.js/);
+  assert.match(output, /Changed declarations with collected test references: 0\/1 /);
+});
+
+test("a replaced default member cannot establish a call or test for the original function", async () => {
+  const core = source("function normalize(value) { return value.trim(); }", "export default { normalize };");
+  const output = await brief({ "src/core.js": core, "src/use.js": "import api from './core.js';\n" }, {
+    "src/core.js": core.replace("trim()", "trim().toLowerCase()"),
+    "src/use.js": source("import api from './core.js';", "api.normalize = fake;", "api.normalize('x');"),
+    "test/use.js": source("import api from '../src/core.js';", "api.normalize = stub;", "it('fake', () => api.normalize('x'));"),
+  });
+  assert.match(output, /Changed declarations with collected test references: 0\/1 /);
+  assert.doesNotMatch(block(output, "src/core.js"), /src\/use\.js:3\||"fake"/);
+  assert.doesNotMatch(output, /calls api\.normalize: src\/core\.js/);
+});
+
+test("a common caller needs a unique file at every re-export hop", async () => {
+  const output = await brief({
+    "src/core.ts": exported,
+    "src/view.ts": source("import { normalize } from './core';", "export function render(value) { return normalize(value); }"),
+    "src/view.js": "export function render(value) { return value; }\n",
+    "src/index.ts": "export { render } from './view';\n",
+  }, { "src/core.ts": changedExport,
+    "test/view.ts": source("import { render } from '../src/index';", "render('x');") });
+  assert.match(output, /Changed declarations with collected test references: 0\/1 /);
+});
+
+test("default shorthand excludes rewritten functions but keeps shadowed writes and ordinary reads", () => {
+  const members = statement => collectBriefBindings("core.js", [
+    "function normalize(value) { return value.trim(); }", statement, "export default { normalize };",
+  ])?.defaultObjectMembers;
+  for (const statement of ["normalize = replacement;", "normalize ||= replacement;", "({normalize} = replacement);",
+    "({fn: [normalize]} = replacement);", "for (normalize of replacements) {}", "normalize++;"]) {
+    assert.equal(members(statement), undefined, statement);
+  }
+  for (const statement of ["function local(normalize) { normalize = stub; }", "const copy = { normalize };",
+    "target.normalize = stub;", "const label = normalize.label;", "if (normalize === replacement) report(normalize);"]) {
+    assert.deepEqual(members(statement), new Set(["normalize"]), statement);
+  }
+});
+
+test("a reassigned function cannot establish a caller or a test through default shorthand", async () => {
+  const core = source("function normalize(value) { return value.trim(); }", "normalize = replacement;", "export default { normalize };");
+  const output = await brief({ "src/core.js": core,
+    "test/use.js": source("import api from '../src/core.js';", "it('replacement', () => api.normalize('x'));"),
+  }, { "src/core.js": core.replace("trim()", "trim().toLowerCase()") });
+  assert.match(output, /Changed declarations with collected test references: 0\/1 /);
+  assert.doesNotMatch(block(output, "src/core.js"), /test\/use\.js:/);
+  assert.doesNotMatch(output, /default object member normalize/);
+});
+
+test("default import aliases share member writes only for the same imported object", async () => {
+  const core = source("function normalize(value) { return value.trim(); }", "export default { normalize };");
+  const imports = "import api from '../src/core.js';";
+  const output = await brief({ "src/core.js": core, "src/other.js": core,
+    "test/replaced.js": source(imports, "import another from '../src/core.js';",
+      "another.normalize = stub;", "it('replaced', () => api.normalize('x'));"),
+    "test/named.js": source(imports, "import {default as another} from '../src/core.js';",
+      "another.normalize = stub;", "it('replaced via alias', () => api.normalize('x'));"),
+    "test/exposed.js": source(imports, "import another from '../src/core.js';",
+      "installMock(another);", "it('exposed', () => api.normalize('x'));"),
+    "test/untouched.js": source("import {default as api} from '../src/core.js';",
+      "import same from '../src/core.js';", "import other from '../src/other.js';",
+      "same.format = stub;", "other.normalize = stub;", "it('original', () => api.normalize('x'));"),
+  }, { "src/core.js": core.replace("trim()", "trim().toLowerCase()") });
+  const section = block(output, "src/core.js");
+  assert.doesNotMatch(section, /^ +test\/(?:replaced|named|exposed)\.js:/m);
+  assert.match(section, /test\/untouched\.js:6/);
+});

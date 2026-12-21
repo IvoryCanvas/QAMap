@@ -5,12 +5,14 @@ import { collectSourceStructure, type SourceStructure, type SymbolImport } from 
 export interface BriefReferenceBinding {
   name: string;
   member?: string;
+  defaultObjectCall?: boolean;
   line: number;
   start: number;
   owner?: string;
   call: boolean;
-  declaration?: { name: string; line: number; start: number; topLevel: boolean; callable: boolean };
+  declaration?: { name: string; line: number; endLine: number; start: number; topLevel: boolean; callable: boolean };
   imported?: SymbolImport;
+  typeOnly?: true;
 }
 
 export interface BriefTestBody {
@@ -23,8 +25,35 @@ export interface BriefTestBody {
 
 export interface BriefBindings {
   structure: SourceStructure;
+  esExports: SourceStructure["exports"];
+  defaultObjectMembers?: Set<string>;
   references: BriefReferenceBinding[];
+  assertionLines: Set<number>;
   avaTests?: BriefTestBody[];
+}
+
+const nodeAssertionMethods = new Set([
+  "deepEqual", "deepStrictEqual", "doesNotMatch", "doesNotReject", "doesNotThrow", "equal", "fail", "ifError",
+  "match", "notDeepEqual", "notDeepStrictEqual", "notEqual", "notStrictEqual", "ok", "rejects", "strictEqual", "throws",
+]);
+
+// Follow assignment patterns to their target without treating obj.fn = ...
+// as a write to obj, or a value in a destructuring default as a target.
+function writesBinding(node: ts.Node): boolean {
+  const parent = node.parent;
+  if (ts.isBinaryExpression(parent)) return parent.left === node
+    && parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
+  if (ts.isForInStatement(parent) || ts.isForOfStatement(parent)) return parent.initializer === node;
+  if (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) {
+    return parent.operator === ts.SyntaxKind.PlusPlusToken || parent.operator === ts.SyntaxKind.MinusMinusToken;
+  }
+  if (ts.isShorthandPropertyAssignment(parent) && parent.name === node
+    || ts.isPropertyAssignment(parent) && parent.initializer === node
+    || ts.isObjectLiteralExpression(parent) || ts.isArrayLiteralExpression(parent)
+    || ts.isSpreadAssignment(parent) || ts.isSpreadElement(parent)
+    || ts.isParenthesizedExpression(parent) || ts.isAsExpression(parent)
+    || ts.isTypeAssertionExpression(parent) || ts.isNonNullExpression(parent)) return writesBinding(parent);
+  return false;
 }
 
 // Bind only the supplied snapshot. Imports, compiler configuration and repository
@@ -67,6 +96,8 @@ export function collectBriefBindings(file: string, lines: string[]): BriefBindin
       && (!declaration.propertyName || ts.isIdentifier(declaration.propertyName)) ? (declaration.propertyName ?? declaration.name).getText(source) : undefined;
     return imported ? { module, imported, local: name, line: lineOf(declaration) } : undefined;
   };
+  // Preserve the ES exports separately. CommonJS properties can have different import semantics.
+  const esExports = structure.exports.slice();
   // Literal CommonJS bindings use the same local/imported identities as ES imports.
   for (const statement of source.statements) if (ts.isVariableStatement(statement)) {
     for (const declaration of statement.declarationList.declarations) {
@@ -111,7 +142,67 @@ export function collectBriefBindings(file: string, lines: string[]): BriefBindin
       }
     }
   }
+  // An object exported as a default does not introduce named exports. Keep
+  // shorthand members separate, and reject any key that could be overwritten.
+  const reassigned = new Set<ts.Declaration>();
+  const defaultObjectMembers = (): Set<string> | undefined => {
+    const assignments = source.statements.filter(ts.isExportAssignment);
+    if (assignments.length !== 1 || assignments[0].isExportEquals || structure.exports.some(entry => entry.exported === "default")
+      || structure.gaps.some(gap => gap.kind.startsWith("metadata-limit:"))) return undefined;
+    const object = assignments[0].expression;
+    if (!ts.isObjectLiteralExpression(object)) return undefined;
+    const keys = new Set<string>(), members = new Set<string>();
+    for (const property of object.properties) {
+      if (!property.name || !ts.isIdentifier(property.name) || keys.has(property.name.text)) return undefined;
+      keys.add(property.name.text);
+      if (!ts.isShorthandPropertyAssignment(property) || property.objectAssignmentInitializer || property.name.text === "__proto__") continue;
+      const declarations = checker.getShorthandAssignmentValueSymbol(property)?.declarations;
+      if (declarations?.length !== 1 || !moduleDeclarations.has(declarations[0]) || reassigned.has(declarations[0])) continue;
+      const declaration = declarations[0];
+      if (ts.isFunctionDeclaration(declaration) && declaration.body || ts.isVariableDeclaration(declaration)
+        && (declaration.parent.flags & ts.NodeFlags.Const) && declaration.initializer
+        && (ts.isArrowFunction(declaration.initializer) || ts.isFunctionExpression(declaration.initializer))) members.add(property.name.text);
+    }
+    return members.size ? members : undefined;
+  };
   const references: BriefReferenceBinding[] = [];
+  const exposedDefaults = new Map<string, Set<string | undefined>>();
+  const assertionLines = new Set<number>();
+  const immutableCallImport = (declaration: ts.Declaration): boolean => {
+    const clause = ts.findAncestor(declaration, ts.isImportClause);
+    if (clause) return !clause.isTypeOnly && !ts.isNamespaceImport(declaration)
+      && !(ts.isImportSpecifier(declaration) && declaration.isTypeOnly);
+    const variable = ts.findAncestor(declaration, ts.isVariableDeclaration);
+    return !!variable && (variable.parent.flags & ts.NodeFlags.Const) !== 0
+      && !(ts.isBindingElement(declaration) && (declaration.initializer || declaration.dotDotDotToken));
+  };
+  const boundAssertion = (declaration: ts.Declaration | undefined, imported: SymbolImport | undefined): boolean => {
+    if (declaration && imported && /^(?:node:)?assert(?:\/strict)?$/.test(imported.module)) {
+      return immutableCallImport(declaration) && (nodeAssertionMethods.has(imported.imported) || imported.imported === "strict"
+        || imported.imported === "default" && !!ts.findAncestor(declaration, ts.isImportClause));
+    }
+    // A destructured method of a known assertion factory is still a specific
+    // binding. A same-named local function provides no such evidence.
+    if (!declaration || !ts.isBindingElement(declaration) || !ts.isObjectBindingPattern(declaration.parent)
+      || declaration.initializer || declaration.dotDotDotToken || !nodeAssertionMethods.has((declaration.propertyName ?? declaration.name).getText(source))) return false;
+    const variable = declaration.parent.parent;
+    if (!ts.isVariableDeclaration(variable) || !(variable.parent.flags & ts.NodeFlags.Const)
+      || !variable.initializer || !ts.isCallExpression(variable.initializer) || !ts.isIdentifier(variable.initializer.expression)) return false;
+    const factory = variable.initializer.expression;
+    const binding = checker.getSymbolAtLocation(factory)?.declarations?.[0];
+    const origin = binding && immutableCallImport(binding) ? importedOf(binding, factory.text) : undefined;
+    if (origin?.module !== "@matteo.collina/tspl" || origin.imported !== "tspl") return false;
+    const context = variable.initializer.arguments[0];
+    const parameter = context && ts.isIdentifier(context) ? checker.getSymbolAtLocation(context)?.valueDeclaration : undefined;
+    if (!parameter || !ts.isParameter(parameter)) return false;
+    const callback = parameter.parent;
+    if (!(ts.isArrowFunction(callback) || ts.isFunctionExpression(callback)) || callback.parameters[0] !== parameter) return false;
+    const test = callback.parent;
+    if (!ts.isCallExpression(test) || test.arguments.at(-1) !== callback || !ts.isIdentifier(test.expression)) return false;
+    const runner = checker.getSymbolAtLocation(test.expression)?.declarations?.[0];
+    const testImport = runner && immutableCallImport(runner) ? importedOf(runner, test.expression.text) : undefined;
+    return testImport?.module === "node:test" && ["test", "it", "default", "*"].includes(testImport.imported);
+  };
   const ownerOf = (node: ts.Node): string | undefined => {
     for (let parent: ts.Node | undefined = node; parent; parent = parent.parent) {
       if ((ts.isFunctionDeclaration(parent) || ts.isClassDeclaration(parent) || ts.isVariableDeclaration(parent)) && parent.name && ts.isIdentifier(parent.name)
@@ -139,9 +230,24 @@ export function collectBriefBindings(file: string, lines: string[]): BriefBindin
           || ts.isSatisfiesExpression(expression.parent)) && expression.parent.expression === expression) expression = expression.parent;
         const callExpression = expression.parent;
         const call = (ts.isCallExpression(callExpression) || ts.isNewExpression(callExpression)) && callExpression.expression === expression;
+        if (call && !member && ts.isCallExpression(callExpression) && boundAssertion(declaration, imported)
+          && source.getLineAndCharacterOfPosition(callExpression.getEnd() - 1).line + 1 === lineOf(node)) assertionLines.add(lineOf(node));
         const topLevel = declaration && moduleDeclarations.has(declaration);
+        if (topLevel && writesBinding(node)) reassigned.add(declaration);
+        const defaultImport = imported?.imported === "default" && declaration
+          && (ts.isImportClause(declaration) || ts.isImportSpecifier(declaration)) && !ts.isTypeOnlyImportDeclaration(declaration);
+        // Default imports of the same module share the object across aliases.
+        // An undefined member means the whole object may have escaped.
+        if (defaultImport && !call) {
+          const exposed = exposedDefaults.get(imported.module) ?? new Set<string | undefined>();
+          exposed.add(member);
+          exposedDefaults.set(imported.module, exposed);
+        }
         references.push({ name: node.text, line: lineOf(node), start: node.getStart(source), owner: ownerOf(node), call, ...(member ? { member } : {}), ...(imported ? { imported } : {}),
-          ...(declaration && !imported ? { declaration: { name: node.text, line: lineOf(declaration), start: declaration.getStart(source), topLevel: !!topLevel,
+          ...(imported && declaration && ts.isTypeOnlyImportDeclaration(declaration) ? { typeOnly: true as const } : {}),
+          ...(defaultImport && call && member ? { defaultObjectCall: true } : {}),
+          ...(declaration && !imported ? { declaration: { name: node.text, line: lineOf(declaration), endLine: source.getLineAndCharacterOfPosition(declaration.getEnd() - 1).line + 1,
+            start: declaration.getStart(source), topLevel: !!topLevel,
             callable: ts.isFunctionDeclaration(declaration) || ts.isClassDeclaration(declaration) || ts.isVariableDeclaration(declaration) && !!declaration.initializer
               && (ts.isArrowFunction(declaration.initializer) || ts.isFunctionExpression(declaration.initializer)) } } : {}) });
       }
@@ -149,8 +255,13 @@ export function collectBriefBindings(file: string, lines: string[]): BriefBindin
     ts.forEachChild(node, visit);
   };
   visit(source);
+  if (exposedDefaults.size) for (const ref of references) {
+    if (!ref.defaultObjectCall || !ref.imported) continue;
+    const exposed = exposedDefaults.get(ref.imported.module);
+    if (exposed?.has(undefined) || exposed?.has(ref.member)) delete ref.defaultObjectCall;
+  }
   const avaTests = collectAvaTestBodies(source, checker, lineOf);
-  return { structure, references, ...(avaTests ? { avaTests } : {}) };
+  return { structure, esExports, defaultObjectMembers: defaultObjectMembers(), references, assertionLines, ...(avaTests ? { avaTests } : {}) };
 }
 
 // Recognize declarations through AVA's imported binding and immutable aliases.

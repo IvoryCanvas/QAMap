@@ -25,23 +25,36 @@ asking. Respect a refusal or a request for independent review.
 
    The base is auto-selected. Add `--base <ref>` only for a known different PR
    base, and `--include-working-tree` only for requested uncommitted changes.
-2. Use the brief as your map, not your limit. It prints the changed hunks with a
-   few context lines, callers and tests matched by name, QAMap's QA focus,
-   unknowns, and what it could not fit. Do not re-run the whole diff or broad
-   searches for what it prints in full.
+   Use base coordinates for deletions. For other lines, cite the selected head
+   or the working tree when reviewing uncommitted changes.
+2. Use the numbered edits as the diff for the lines shown. Reuse exact HEAD
+   lines for citations. Review visible base and head lines in place, even in
+   partial files. When full head source is shown, review it in place. Reuse
+   stated exports and package type unless resolution is unclear. Group
+   missing context, callers and test APIs into one bounded shell command
+   when possible. Prefer git grep -n -E and short line ranges. Limit
+   searches to relevant paths and matching lines. Stop reading once
+   behavior, impact and test imports are supported. For compound conditions,
+   explain in evaluation order which inputs bypass checks, which checks are
+   required and when each fallback runs. When asked to author tests, cover
+   the intended change and a compatible case as well as any new regression.
+   For parallel implementations, check only unresolved differences. Expand
+   for omissions, inconsistent evidence or unresolved risks. Reopen the full
+   diff only when needed to resolve them.
 3. Look for bugs before planning tests. Before concluding:
-   - Run the `git diff` command the brief gives for each file under "Not fully
-     shown". Reading a file at HEAD cannot show removed lines.
-   - Read the whole changed function once when the brief says lines between
-     its hunks are not shown, or when the change touches a guard, an early
+   - Recover missing changes under "Not fully shown" with a scoped `git diff`.
+     Reading a file at HEAD cannot show removed lines.
+   - Check the whole changed function once, reusing visible lines, when gaps in
+     its hunks could matter or the change touches a guard, an early
      return, error handling, a log level, a transaction or shared state.
    - For each removed or rewritten behavior, state the old behavior, the new
      one, and one concrete failure scenario. Examples: a retry after a partial
      failure, a concurrent request, a caller that does not handle a new error,
      or removed behavior that nothing replaces.
    - Check before you call something new, removed, worse, untested, unused or
-     fully updated. Use `git show <base>:<path>` for the old version, or one
-     repository-wide search.
+     fully updated. Start with the evidence shown. Use
+     `git show <base>:<path>` or search the selected revision for missing
+     evidence.
    - If an open question decides whether a finding is real (a crash, an error
      response, lost or duplicated data), settle it with a targeted read instead
      of leaving it unknown.
@@ -55,7 +68,7 @@ asking. Respect a refusal or a request for independent review.
    after the report. Respect any read-only restriction. For an explicit request
    to write or run tests, continue within that scope.
 
-`qa brief` ships with `@ivorycanvas/qamap@0.5.4`. If `qamap` is missing, rejects
+`qa brief` ships with `@ivorycanvas/qamap@0.5.5`. If `qamap` is missing, rejects
 `brief`, or fails, report the blocker. Do not retry, install, upgrade or switch to
 another review without permission.
 The analysis does not upload source code or make another LLM call; the
@@ -75,6 +88,9 @@ the host's policy. For an execution-only request, start at step 3.
 2. Follow the repository's existing framework, test location and fixture
    conventions. Add or update the smallest set of tests that exercises the
    supported change or regression. Keep unrelated code out of the patch.
+   When comparing revisions, verify that imports resolve on both. Use separate
+   named tests for an intended change and any newly introduced regression.
+   Report a failure to load the test separately from a failed assertion.
 3. Run project tests only when the user asks for execution or has already
    authorized it for the task. Use the narrowest established repository command
    that covers the relevant tests. See the [execution guide](references/advanced-workflow.md#running-requested-tests)

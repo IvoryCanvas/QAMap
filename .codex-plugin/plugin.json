@@ -1,6 +1,6 @@
 {
   "name": "qamap",
-  "version": "0.5.4",
+  "version": "0.5.5",
   "description": "Review a pull request from one local brief: the diff, the tests and callers of changed code, and change signals. No LLM call, no upload.",
   "author": {
     "name": "IvoryCanvas",
@@ -45,7 +45,7 @@
   "extensions": {
     "com.openai": {
       "publication": {
-        "release_notes": "QAMap 0.5.4 surfaces more review evidence for changed guards, Python and AVA tests, in-place array updates, and competing writes while a callback is pending. The brief cites source and assertion lines so reviewers can verify each finding. The portable bundle requires QAMap CLI 0.5.4."
+        "release_notes": "QAMap 0.5.5 keeps relevant test assertions and short resolved helpers in compact review briefs, reduces questions for equivalent guard rewrites, and connects QA findings to test authoring when requested. The portable bundle requires QAMap CLI 0.5.5."
       }
     }
   }

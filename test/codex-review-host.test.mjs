@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { codexArguments, summarizeCodexRun } from "../scripts/agent-bench/codex-review-host.mjs";
 import { aggregateRuns } from "../scripts/agent-bench/review-judge.mjs";
+import { ranQamap } from "../scripts/agent-bench/external-review.mjs";
 
 const receipt = usage => ({ type: "turn.completed", usage });
 const answer = { type: "item.completed", item: { type: "agent_message", text: "Review findings" } };
@@ -58,6 +59,29 @@ test("a Codex QAMap arm requires a successfully emitted brief", () => {
   assert.equal(summarize(completed({ ...tool, exit_code: 1 })).completed, false);
   assert.equal(summarize(completed({ ...tool, aggregated_output: "QAMap did not run" })).completed, false);
   assert.equal(summarize(completed(tool)).completed, true);
+});
+
+test("structured authoring excludes repeated QAMap attempts while preserving the host receipt", () => {
+  const expected = "/tmp/qamap qa brief --no-report --base main --head HEAD";
+  const attempt = (command, exit_code = 0) => ({ type: "item.completed",
+    item: { type: "command_execution", command, exit_code, aggregated_output: exit_code ? "" : "QAMap brief: main...HEAD" } });
+  const summarize = (...items) => summarizeCodexRun(transcript(...items, answer, receipt(validUsage)), {
+    requireQamapBrief: true, expectedBriefCommand: expected,
+    isQamapCommand: command => ranQamap([command], { includeDirectNode: true }),
+  });
+  const success = attempt(expected);
+  assert.equal(summarize(success, attempt("git diff --stat")).completed, true);
+  assert.equal(summarize(success, attempt(`grep -F '"/tmp/qamap" qa brief' README.md`)).completed, true);
+  for (const items of [[success, success],
+    [success, attempt(`/bin/zsh -lc '"/tmp/qamap" qa brief --no-report --base main --head HEAD'`)],
+    [success, attempt(`node "build directory/dist/cli.js" qa brief`)], [attempt(`/bin/sh -c '${expected}'`, 1), success],
+    [success, attempt(expected, 1)], [success, attempt("qamap qa brief --no-report")],
+    [attempt("node dist/cli.js qa brief", 1), success]]) {
+    const result = summarize(...items);
+    assert.equal(result.completed, false);
+    assert.deepEqual(result.policyViolations, ["repeated-qamap-command"]);
+    assert.equal(result.totalTokens, validUsage.input_tokens + validUsage.output_tokens);
+  }
 });
 
 test("Codex uses an explicit model, a fresh read-only session and no rules bypass", () => {

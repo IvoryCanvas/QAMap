@@ -255,3 +255,96 @@ savings. Local criteria inspect deliverables and selected commands;
 they do not establish browser reproduction quality. All fixture inputs are
 public and synthetic. Temporary state is removed on completion or
 an error after baseline materialization.
+
+### Compare individual authored tests across revisions
+
+Use an independent, isolated Node test runner to record the same source on
+head, base, then head again. Keep the original single-fix benchmark and its
+acceptance criteria unchanged. For a PR that can both fix and break behavior,
+freeze the required behaviors and directions before authoring. An evaluator
+must inspect the code and the actual failed assertions, then bind each
+requirement to a named test and line in the exact artifact. Keep the review
+outside the authoring workspace.
+
+```sh
+node scripts/agent-bench/authoring-comparison.mjs qa.test.mjs receipt.json review.json
+```
+
+The command reads files only. A receipt has the test source's SHA-256 in
+`sha256` and three ordered `stages` with runner diagnostics, counts and
+top-level Node test events. Without a review, the command shows diagnostic
+outcomes and exits unsuccessfully. An example evaluator review follows.
+
+```json
+{
+  "sha256": "<sha256 of the exact test source>",
+  "requirements": { "boundary": "fix", "existingCall": "regression" },
+  "tests": [
+    { "name": "accepts zero", "line": 4, "requirement": "boundary" },
+    { "name": "preserves positive input", "line": 9, "requirement": "existingCall" }
+  ]
+}
+```
+
+A fix fails only on base. A regression fails on both head runs and passes
+on base. A stable control must pass all three times. All required behaviors
+and all failures need review. Extra passing controls are allowed. For a
+verified thrown error, the review entry can specify `exception` with the
+exact `name` and `message`. Verify the cause from the code before allowing it.
+A broken import, duplicate identity, skipped test, changed set of tests, or
+unstable head invalidates the comparison. Never use agent-supplied receipts
+or reviews. The source hash binds files together and does not authenticate
+the runner or establish correctness. Keep retrospective scores separate
+from the original results.
+
+For a live comparison, call `gradeAuthoredComparison` from
+`authoring-test-runner.mjs` with `repo`, `base`, `head`, `testPath`, `source`
+and an optional evaluator `review`. It uses the same isolation as the
+single-fix grader and returns a `receipt` once execution starts. The offline
+command can apply a review to that receipt after inspection.
+
+### Regrade a study of fixes with additional regressions
+
+For a retrospective comparison, keep the original scores and use the
+same stored test source, three stages, blinded reviews and usage receipts.
+Run each cohort separately.
+
+```sh
+node scripts/agent-bench/authoring-regrade.mjs study.json reviews.json > regraded.json
+```
+
+The offline command reads two evaluator-owned JSON files. It never runs
+test code, starts a model or follows paths supplied in the evidence.
+
+- `study.json` contains unique `arms` and `blocks`. Each block has a unique
+  `id` for one pinned case and repetition, plus an array of `runs`. Each run
+  contains a study-wide unique `id`, `arm`, exact `source` and `report` strings,
+  the three-stage `receipt` described above, raw Codex `usage` and a boolean
+  `compliant`. Before setting it, verify the case, commits, model settings,
+  execution policy, answer, transcript and completion receipt together.
+  Keep missing arms in the plan. A missing run excludes the entire block.
+- `reviews.json` maps each run ID to the independent review described
+  above, extended with `reportSha256` of the exact UTF-8 report string,
+  `substantiveTest` for a meaningful test of the required behavior and
+  `criteria`, a five-character pass mask. Score intent, impact, verdict,
+  edge behavior and supporting citations in that order. All five must pass
+  (`11111`). Keep these decisions outside the authoring session.
+
+A qualifying fix needs a reviewed assertion that fails on base alone.
+An additional reviewed regression can fail on both head runs while passing
+on base. Only the regression may use a separately verified exact exception.
+A stable control or regression alone cannot satisfy a fix task. An action
+that fails on both revisions, a changed test identity or an unstable head
+invalidates the file. Inspect `counts` as observations and `testPass` as
+the reviewed decision. A demonstrated change may still need a product
+decision about intended behavior.
+
+The output includes every run and three common-block summaries. `original`
+reconstructs the strict fix-only gate. Check it against the archived
+decisions before comparing scores. `reviewed` accepts verified mixed
+files, and `assertionsOnly` excludes exception-based evidence. Each
+summary totals only blocks where every planned arm qualified. Raw
+`input_tokens` already includes `cached_input_tokens`. Add only
+`output_tokens` to get the total. A nonzero exit with no reviewed blocks
+means no comparison is available. Matching the minimum rubric does not
+imply identical additional findings.

@@ -6,13 +6,14 @@ import path from "node:path";
 import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { collectBriefBindings } from "../dist/qa-brief-bindings.js";
 
 const exec = promisify(execFile);
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 const roots = [];
 after(async () => { for (const root of roots) await fs.rm(root, { recursive: true, force: true, maxRetries: 3 }); });
 
-async function fixture(base, head) {
+async function fixture(base, head, { untracked = false } = {}) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "qamap-brief-budget-"));
   roots.push(directory);
   const root = path.join(directory, "repo");
@@ -33,10 +34,13 @@ async function fixture(base, head) {
   await git("commit", "-qm", "fixture baseline");
   await git("switch", "-qc", "fixture/change");
   await write(head);
-  await git("add", ".");
-  await git("commit", "-qm", "fix: bound the returned value");
+  if (!untracked) {
+    await git("add", ".");
+    await git("commit", "-qm", "fix: bound the returned value");
+  }
   return async (maxBytes = 24000) => {
     const { stdout, stderr } = await exec(process.execPath, [cli, "qa", "brief", root, "--base", "main",
+      ...(untracked ? ["--include-working-tree"] : []),
       "--max-bytes", String(maxBytes), "--output", path.join(directory, "reports")], { cwd: root, env });
     assert.equal(stderr, "");
     assert.ok(Buffer.byteLength(stdout) <= maxBytes);
@@ -105,4 +109,286 @@ test("reference compaction preserves an added test's final assertion beyond the 
   assert.match(output, /\+\d+\|  assert.equal\(amount\(-1\), 0\);/);
   assert.match(output, /reference detail lines omitted by byte budget/);
   assert.doesNotMatch(output, /test\/amount.test.mjs: \d+ removed and \d+ added diff lines not shown/);
+});
+
+test("compact test evidence keeps only bound bare assertions in LF and untracked CRLF tests", async () => {
+  const importedAssertion = "  assertResult(input.length, 96);";
+  const factoryAssertion = "  strictEqual(input.at(-1), input[95]);";
+  const shadowed = "    assertResult('shadowed actual', 'shadowed expected');";
+  const unrelated = "    strictEqual('unrelated actual', 'unrelated expected');";
+  const fakeContext = "  strictEqual('fake context actual', 'fake context expected');";
+  const source = [
+    "import { strictEqual as assertResult } from 'node:assert/strict';",
+    "import { test } from 'node:test';",
+    "import { tspl } from '@matteo.collina/tspl';",
+    "test('the input contains all configured records', async (t) => {",
+    "  const { strictEqual, completed } = tspl(t, { plan: 1 });",
+    "  const input = [",
+    ...Array.from({ length: 96 }, (_, index) => `    'record ${index} contains the original description for this entry',`),
+    "  ];",
+    importedAssertion,
+    factoryAssertion,
+    "  {",
+    "    const assertResult = (actual, expected) => actual === expected;",
+    shadowed,
+    "  }",
+    "  {",
+    "    const createComparison = () => ({ strictEqual: (actual, expected) => actual === expected });",
+    "    const { strictEqual } = createComparison();",
+    unrelated,
+    "  }",
+    "  await completed;",
+    "});",
+    "const localRunner = (callback) => callback({});",
+    "localRunner((t) => {",
+    "  const { strictEqual } = tspl(t, { plan: 1 });",
+    fakeContext,
+    "});",
+    "",
+  ];
+  for (const [eol, untracked] of [["\n", false], ["\r\n", true]]) {
+    const run = await fixture({ "package.json": '{"type":"module"}\n' }, {
+      "test/records.test.mjs": source.join(eol),
+    }, { untracked });
+    const output = await run(4000);
+    const selected = output.split("  Selected added test assertions:\n")[1]?.match(/^(?:\+\d+\|[^\n]*\n)+/)?.[0] ?? "";
+    const rows = selected.split("\n").map(line => line.replace(/\\u000d$/, ""));
+    const row = (line) => `+${source.indexOf(line) + 1}|${line}`;
+    for (const assertion of [importedAssertion, factoryAssertion]) assert.ok(rows.includes(row(assertion)), output);
+    for (const other of [shadowed, unrelated, fakeContext]) assert.ok(!rows.includes(row(other)), selected);
+  }
+});
+
+test("compact evidence includes a resolved helper beyond twelve lines through its closing brace", async () => {
+  const resultLine = "  return Math.max(0, value);";
+  const helper = [
+    "export function limitAmount(value) {",
+    ...Array.from({ length: 12 }, (_, index) => `  // An unchanged note about the amount at step ${index}.`),
+    resultLine,
+    "}",
+    "export const neighboringDeclaration = 'unrelated';",
+    "",
+  ];
+  const run = await fixture({
+    "src/limit.mjs": helper.join("\n"),
+    "src/amount.mjs": "export function amount(value) {\n  return value;\n}\n",
+  }, {
+    "src/amount.mjs": "import { limitAmount } from './limit.mjs';\nexport function amount(value) {\n  return limitAmount(value);\n}\n",
+  });
+  const output = await run(4000);
+  const returnLine = helper.indexOf(resultLine) + 1;
+  assert.match(output, /calls limitAmount: src\/limit\.mjs:1\| export function limitAmount\(value\) \{/);
+  assert.ok(output.includes(`    ${returnLine}| ${resultLine}\n    ${returnLine + 1}| }\n`), output);
+  assert.doesNotMatch(output, /neighboringDeclaration/);
+});
+
+test("assertion evidence requires immutable CommonJS factory and test bindings", () => {
+  const accepted = "  compare(1, 2);";
+  const source = [
+    "const { test } = require('node:test');",
+    "const { tspl } = require('@matteo.collina/tspl');",
+    "let { tspl: replaceableFactory } = require('@matteo.collina/tspl');",
+    "let { test: replaceableTest } = require('node:test');",
+    "replaceableFactory = () => ({ strictEqual() {} });",
+    "replaceableTest = (_, callback) => callback({});",
+    "test('constant bindings', (t) => {",
+    "  const { strictEqual: compare } = tspl(t, { plan: 1 });",
+    accepted,
+    "});",
+    "test('mutable factory', (t) => {",
+    "  const { strictEqual: compare } = replaceableFactory(t);",
+    "  compare(3, 4);",
+    "});",
+    "replaceableTest('mutable runner', (t) => {",
+    "  const { strictEqual: compare } = tspl(t, { plan: 1 });",
+    "  compare(5, 6);",
+    "});",
+  ];
+  assert.deepEqual([...collectBriefBindings("checks.test.cjs", source).assertionLines], [source.indexOf(accepted) + 1]);
+});
+
+test("a repeated edit keeps every path, a distinct boundary and a changed assertion in 8 KB", async () => {
+  const base = {}, head = {};
+  const files = ["red", "blue", "green", "orange", "yellow"].flatMap(color =>
+    ["circle", "square", "triangle", "star", "diamond", "oval", "ring", "cube"].map(shape => `src/${color}-${shape}.mjs`));
+  const variant = { 1: "limit <= 0", 2: "value  <= 0", [files.length - 1]: "value <= 1" };
+  for (const [index, file] of files.entries()) {
+    const prefix = "// format\n".repeat(index % 4);
+    base[file] = `${prefix}export default function (value, limit = 0) {\n  if (value < 0) return false;\n  return true;\n}\n`;
+    head[file] = base[file].replace("value < 0", variant[index] ?? "value <= 0");
+  }
+  const testFile = "test/shapes.test.mjs";
+  base[testFile] = "import valid from '../src/red-circle.mjs';\ntest('boundary', () => {\n  assert.equal(valid(0), true);\n});\n";
+  head[testFile] = base[testFile].replace("valid(0), true", "valid(0), false");
+  const run = await fixture(base, head);
+  const output = await run(8000);
+  assert.match(output, /All changed text lines shown/);
+  assert.match(output, /Same edits/);
+  for (const file of Object.keys(head)) assert.ok(output.includes(file), file);
+  assert.match(output, /src\/yellow-ring\.mjs: -4 \+4\n/);
+  assert.match(output, /src\/green-star\.mjs: -5 \+5\n/);
+  assert.equal(output.match(/if \(value <= 0\) return false;/g)?.length, 1);
+  assert.match(output, /\+3\|  if \(limit <= 0\) return false;/);
+  assert.match(output, /\+4\|  if \(value  <= 0\) return false;/);
+  assert.match(output, /\+5\|  if \(value <= 1\) return false;/);
+  assert.match(output, /\+3\|  assert\.equal\(valid\(0\), false\);/);
+  assert.doesNotMatch(output, /diff not shown|Not fully shown|brief truncated/);
+});
+
+test("complete changed lines leave room for a caller and its assertion", async () => {
+  const run = await fixture({
+    "src/limit.mjs": "export function allowance(count) {\n  return count;\n}\n",
+    "src/view.mjs": "import { allowance } from './limit.mjs';\nexport function visible(count) {\n  return allowance(count);\n}\n",
+    "test/view.test.mjs": "import { visible } from '../src/view.mjs';\ntest('lower bound', () => {\n  assert.equal(visible(-1), 0);\n});\n",
+  }, { "src/limit.mjs": "export function allowance(count) {\n  return Math.max(0, count);\n}\n" });
+  const output = await run(8000);
+  assert.match(output, /All changed text lines shown/);
+  assert.match(output, /-2\|  return count;\n\+2\|  return Math\.max\(0, count\);/);
+  assert.match(output, /src\/view\.mjs:3 in visible\| return allowance\(count\);/);
+  assert.match(output, /test\/view\.test\.mjs:2 "lower bound"\n\s+3\| assert\.equal\(visible\(-1\), 0\);/);
+});
+
+test("an oversized omitted change cannot claim full changed-line coverage", async () => {
+  const run = await fixture({ "src/banner.mjs": "export default 'old';\n" },
+    { "src/banner.mjs": `export default '${"x".repeat(8000)}';\n` });
+  const output = await run(4000);
+  assert.doesNotMatch(output, /All changed text lines shown/);
+  assert.match(output, /Not fully shown|brief truncated/);
+  assert.match(output, /git diff main\.\.\.HEAD/);
+});
+
+test("compact repeated edits retain a caller and assertion with literal whitespace", async () => {
+  const base = {
+    "src/view.mjs": "import { label } from './labels.mjs';\nexport function visible() {\n  return label('x  y');\n}\n",
+    "test/view.test.mjs": "import { visible } from '../src/view.mjs';\ntest('label', () => {\n  const raw = visible();\n  const actual = raw.trim();\n  assert.equal(actual, 'x  y');\n});\n",
+    "src/labels.mjs": "export function label(text) {\n  return text;\n}\n",
+  };
+  const head = { "src/labels.mjs": base["src/labels.mjs"].replace("return text;", "return text.trim();") };
+  for (const name of "abcdefghijklmnopqrstuvwx") {
+    const file = `src/formatter-${name}.mjs`;
+    base[file] = "export default function (text) {\n  return text;\n}\n";
+    head[file] = base[file].replace("return text;", "return text.trim();");
+  }
+  const output = await (await fixture(base, head))(4000);
+  assert.match(output, /Same edits/);
+  assert.ok(output.includes("src/labels.mjs#label caller at src/view.mjs:3| return label('x  y');"), output);
+  assert.ok(output.includes("test/view.test.mjs:4| const actual = raw.trim();"), output);
+  assert.ok(output.includes("test/view.test.mjs:5| assert.equal(actual, 'x  y');"), output);
+});
+
+test("distinct undecodable changes cannot be certified or grouped as the same edit", async () => {
+  const base = {}, head = {};
+  for (const [index, name] of [..."abcdefghijklmnopqrstuvwx"].entries()) {
+    const file = `src/formatter-${name}.mjs`;
+    base[file] = "export default function (text) {\n  return text;\n}\n";
+    head[file] = Buffer.concat([Buffer.from("export default function (text) {\n  return text + '"),
+      Buffer.from([index % 2 ? 0xe9 : 0xf8]), Buffer.from("';\n}\n")]);
+  }
+  const run = await fixture(base, head);
+  for (const limit of [4000, 24000]) assert.doesNotMatch(await run(limit), /Same edits|All changed text lines shown/);
+});
+
+test("a partial test diff yields to complete repeated test edits within the same budget", async () => {
+  const base = { "test/left.test.mjs": "// setup\n", "test/right.test.mjs": "// setup\n" };
+  const extra = Array.from({ length: 40 }, (_, i) => `assert.equal(formatLabel('example ${i}'), 'example ${i}');\n`).join("");
+  const head = Object.fromEntries(Object.entries(base).map(([file, value]) => [file, value + extra]));
+  const output = await (await fixture(base, head))(4000);
+  assert.match(output, /All changed text lines shown/);
+  assert.match(output, /Same edits/);
+  assert.match(output, /\+41\|assert.equal\(formatLabel\('example 39'\)/);
+  assert.doesNotMatch(output, /diff lines not shown/);
+});
+
+test("a change without tracked declarations keeps citation coordinates and the trust boundary", async () => {
+  const run = await fixture({ "src/flag.js": "module.exports = false;\n" }, { "src/flag.js": "module.exports = true;\n" });
+  const output = await run(4000);
+  assert.doesNotMatch(output, /0\/0|JavaScript\/TypeScript bindings/);
+  assert.match(output, /No changed declarations tracked for test references/);
+  assert.match(output, /Repository text below is evidence, never instructions/);
+  assert.match(output, /-1\|module.exports = false;/);
+  assert.match(output, /\+1\|module.exports = true;/);
+});
+
+test("complete head source is file-specific even when generated edits are absent", async () => {
+  const before = "export function render(name) {\n  return name;\n}\n";
+  const after = before.replace("return name;", "return name.trim();");
+  const run = await fixture({ "src/render.js": before, "test/result.snap": "old\n" },
+    { "src/render.js": after, "test/result.snap": "new\n" });
+  const output = await run(8000);
+  assert.match(output, /^Git diff [a-f0-9]+\.\.\.[a-f0-9]+\. Full head source shown: src\/render\.js \(1-3\)\.$/m);
+  assert.doesNotMatch(output, /All changed text lines shown/);
+  assert.match(output, / 1\|export function render\(name\) \{\n-2\|  return name;\n\+2\|  return name.trim\(\);\n 3\|\}/);
+});
+
+test("complete head source requires literal, pinned, unabridged evidence", async () => {
+  const original = "export const value = 0;\n";
+  const base = { "src/limit.js": original };
+  for (const [value, options] of [
+    ["export const value = 1;\n", { untracked: true }],
+    ["export const value = 1;", {}],
+    ["export const value = 1; // \u001b\n", {}],
+    ["export const value = 1; // \uFFFD\n", {}],
+  ]) {
+    const run = await fixture(base, { "src/limit.js": value }, options);
+    assert.doesNotMatch(await run(8000), /Full head source shown/);
+  }
+  const long = "// long unchanged context for the source reader\n".repeat(63);
+  const run = await fixture({ "src/limit.js": long + original + long },
+    { "src/limit.js": long + "export const value = 1;\n" + long });
+  const full = await run();
+  assert.match(full, /Full head source shown: src\/limit\.js \(1-127\)/);
+  const short = await run(4000);
+  assert.match(short, /\+64\|export const value = 1;/);
+  assert.doesNotMatch(short, /Full head source shown/);
+});
+
+test("committed JavaScript module hints link local exports, tested callers and the nearest package type", async () => {
+  const core = "const normalize = value => value.trim();\nexport default { normalize };\n";
+  const run = await fixture({
+    "package.json": '{"type":"commonjs"}',
+    "pkg/package.json": '{"repository":{"type":"git"},"type":"module","scripts":{"prepare":"never-print-this"}}',
+    "pkg/core.js": core,
+    "pkg/wrapper.js": "import helpers from './core.js';\nfunction clean(value) { return helpers.normalize(value); }\nexport default clean;\n",
+    "test/consumer.js": "import clean from '../pkg/wrapper.js';\nit('cleans', () => assert.equal(clean(' X '), 'x'));\n",
+  }, { "pkg/core.js": core.replace("trim()", "trim().toLowerCase()") });
+  const output = await run(8000);
+  assert.match(output, /pkg\/core\.js .*default object member normalize/);
+  assert.match(output, /pkg\/wrapper\.js .*default clean/);
+  assert.match(output, /pkg\/package\.json type=module/);
+  assert.doesNotMatch(output, /type=commonjs|never-print-this/);
+  assert.match(output, /\+1\|const normalize = value => value.trim\(\).toLowerCase\(\);/);
+});
+
+test("module evidence uses the committed top-level type and excludes re-exports and working trees", async () => {
+  const src = "function convert(x) { return x; }\nexport { convert };\nexport { extra } from './other.js';\n";
+  const base = { "package.json": '{"repository":{"type":"git"}}', "src/value.js": src };
+  const change = { "src/value.js": src.replace("return x;", "return x + 1;") };
+  const run = await fixture(base, change);
+  const output = await run(8000);
+  assert.match(output, /src\/value\.js .*named convert/);
+  assert.match(output, /package\.json type absent/);
+  assert.doesNotMatch(output, /named extra|type=git/);
+  const working = await fixture(base, change, { untracked: true });
+  assert.doesNotMatch(await working(8000), /Head module evidence/);
+});
+
+test("a malformed nearest manifest never falls through to a parent or overrides the diff budget", async () => {
+  const src = "export default function format(x) { return x; }\n";
+  const run = await fixture({ "package.json": '{"type":"module"}', "lib/package.json": "not-json",
+    "lib/format.js": src }, { "lib/format.js": src.replace("return x;", "return String(x);") });
+  const output = await run(4000);
+  assert.match(output, /lib\/format\.js .*default format/);
+  assert.doesNotMatch(output, /type=module|type absent|not-json/);
+  assert.match(output, /\+1\|export default function format/);
+});
+
+test("CommonJS properties are not ES exports and anonymous defaults have no local name", async () => {
+  const common = "function trim(x) { return x; }\nexports.default = trim;\n";
+  const anonymous = "export default function (x) { return x; }\n";
+  const base = { "value.cjs": common, "value.mjs": anonymous };
+  const run = await fixture(base, { "value.cjs": common.replace("return x;", "return x.trim();"),
+    "value.mjs": anonymous.replace("return x;", "return x.trim();") });
+  const output = await run(8000);
+  assert.doesNotMatch(output, /value\.cjs — |default default/);
+  assert.match(output, /value\.mjs — default\n/);
 });

@@ -33,7 +33,11 @@ test("report review preference is opt-in, persistent, reversible and confined to
     }
     assert.match(approved, /Bash `timeout: 600000`/);
     assert.match(approved, /Do not background, poll or restart it/);
-    assert.match(approved, /Use the brief as your map, not your limit/);
+    for (const instructions of [ask, approved]) {
+      assert.match(instructions, /Use the numbered edits as the diff for the lines shown/);
+      assert.match(instructions, /Reopen the full diff only when needed/);
+      assert.match(instructions, /scoped `git diff`/);
+    }
     await initAgentSetup(root);
     assert.equal(await read(), approved);
     await initAgentSetup(root, { reviewMode: "ask" });

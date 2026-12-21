@@ -1,3 +1,4 @@
+import { compareAuthoredTests, stageProblem } from "./authoring-comparison.mjs";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -165,7 +166,17 @@ async function executeStage(phase, args, directory, driverPath, testPath, timeou
   return { phase, ...result, tests, counts, malformedReceipt };
 }
 
-export async function gradeAuthoredTest({ repo, fixed, regressed, testPath, source, expectedFailure, timeoutMs = 10_000 }) {
+export function gradeAuthoredTest(input) {
+  return runIsolated(input, false);
+}
+
+// The historical single-fix oracle keeps its original early exits. Mixed
+// evaluation requires a separately supplied review, never an agent verdict.
+export function gradeAuthoredComparison({ repo, head, base, testPath, source, review, timeoutMs }) {
+  return runIsolated({ repo, fixed: head, regressed: base, testPath, source, review, timeoutMs }, true);
+}
+
+async function runIsolated({ repo, fixed, regressed, testPath, source, expectedFailure, review, timeoutMs = 10_000 }, mixed) {
   const stages = [];
   const artifactSha256 = typeof source === "string" && Buffer.byteLength(source) <= maxArtifactBytes
     ? createHash("sha256").update(source).digest("hex") : null;
@@ -173,7 +184,7 @@ export async function gradeAuthoredTest({ repo, fixed, regressed, testPath, sour
   if (!safePath(testPath) || !/\.[cm]?[jt]s$/.test(testPath) || !artifactSha256 || !source.trim()
     || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120_000) return finish("invalid-artifact");
   const oracle = failureOracle(expectedFailure);
-  if (!oracle) return finish("invalid-oracle");
+  if (!mixed && !oracle) return finish("invalid-oracle");
   const args = await configureSandbox();
   if (!args) return finish("sandbox-unavailable");
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "qamap-authoring-grade-"));
@@ -185,6 +196,17 @@ export async function gradeAuthoredTest({ repo, fixed, regressed, testPath, sour
     await fs.writeFile(driverPath, driver, { flag: "wx" });
     await stageCommit(repo, fixed, fixedTree, testPath, artifact);
     await stageCommit(repo, regressed, regressionTree, testPath, artifact);
+    if (mixed) {
+      const receipt = { sha256: artifactSha256, stages };
+      for (const [phase, tree] of [["head", fixedTree], ["base", regressionTree], ["head", fixedTree]]) {
+        const stage = await executeStage(phase, args, tree, driverPath, testPath, timeoutMs);
+        stages.push(stage);
+        const problem = stageProblem(stage);
+        if (problem) return { ...finish(problem), phase, receipt };
+      }
+      const comparison = compareAuthoredTests({ source, receipt, review });
+      return { ...finish(comparison.status), comparison, receipt };
+    }
     const usable = (stage) => !stage.signal && !stage.timedOut && !stage.truncated && !stage.spawnFailed && !stage.malformedReceipt
       && stage.counts?.tests > 0 && !stage.counts.cancelled && !stage.counts.skipped && !stage.counts.todo;
     const passed = (stage) => usable(stage) && stage.exitCode === 0 && !stage.counts.failed
