@@ -68,7 +68,7 @@ asking. Respect a refusal or a request for independent review.
    after the report. Respect any read-only restriction. For an explicit request
    to write or run tests, continue within that scope.
 
-`qa brief` ships with `@ivorycanvas/qamap@0.5.4`. If `qamap` is missing, rejects
+`qa brief` ships with `@ivorycanvas/qamap@0.5.5`. If `qamap` is missing, rejects
 `brief`, or fails, report the blocker. Do not retry, install, upgrade or switch to
 another review without permission.
 The analysis does not upload source code or make another LLM call; the

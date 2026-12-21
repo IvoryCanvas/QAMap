@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## 0.5.5 - 2026-12-21
+
+npm and plugin publication are separate steps.
+See the [0.5.5 release record](docs/releases/0.5.5.md).
+
+### Changed
+
+- Use spare space in committed JavaScript briefs for selected exports and the nearest package type. Group missing evidence in targeted reads and explain compound conditions in evaluation order.
+- Separate tests that verify the original fix from tests that expose a new regression in the offline benchmark. Require exact source and usage receipts for comparisons.
+- Keep relevant assertions and short helper bodies in compact QA briefs. List source locations for context omitted by the brief and trace literal fixture tables to their consumers when import resolution is unambiguous.
+- Reduce redundant questions for equivalent condition rewrites. Connect changed boundary behavior to direct and caller tests with their actual assertions.
+- Carry test-authoring requests through to the repository's existing framework. Compare native host usage, report quality, and the same authored test on fixed, regressed, and restored snapshots.
+
+### Fixed
+
+- Trace calls through shorthand members of default-exported objects. Skip reassigned functions and calls that may have been replaced through a second import of the same object.
+- Reject repeated CLI brief invocations when checking single-invocation benchmark results.
+- Recover bound assertion aliases in folded JavaScript and TypeScript test diffs, including CRLF working-tree tests, without treating a shadowed or reassigned binding as an assertion.
+
 ## 0.5.4 - 2026-11-23
 
 npm and plugin publication are separate steps.
