@@ -234,8 +234,10 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
     if (!baseSha || !headSha || !compareOutcomes) return text;
     const candidates = files.filter(file => file.kind === "source" && file.status === "M" && (file.added || file.deleted));
     const size = (sha: string) => async (file: string) => Number(await blobSize(`${sha}:${file}`));
-    const entry = await sharedTestEntry(candidates.map(file => file.path),
-      { read: createReader(top, baseSha), size: size(baseSha) }, { read: reader, size: size(headSha) }).catch(() => "");
+    // Compare the endpoints of the three-dot diff, even when the target has moved.
+    const start = candidates.length ? await git(top, ["merge-base", baseSha, headSha]).then(s => s.trim(), () => "") : "";
+    const entry = start ? await sharedTestEntry(candidates.map(file => file.path),
+      { read: createReader(top, start), size: size(start) }, { read: reader, size: size(headSha) }).catch(() => "") : "";
     const insert = (body: string, extra: string): string => extra ? body.replace("\n", () => "\n" + extra) : body;
     if (!partial) return Buffer.byteLength(text + entry) <= maxBytes ? insert(text, entry) : text;
     // Recover space from the reference caveat only when doing so buys evidence.

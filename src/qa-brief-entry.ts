@@ -50,7 +50,11 @@ function exportsOf(source: ts.SourceFile) {
     const modifiers = ts.getModifiers(statement);
     if (modifiers?.some(token => token.kind === ts.SyntaxKind.DeclareKeyword)) continue;
     if (modifiers?.some(token => token.kind === ts.SyntaxKind.DefaultKeyword)) {
-      if (ts.isClassDeclaration(statement) || (ts.isFunctionDeclaration(statement) && statement.body)) values.add("default");
+      if (ts.isClassDeclaration(statement) || (ts.isFunctionDeclaration(statement) && statement.body)) {
+        values.add("default");
+        // A separate export clause can expose the local binding under another name.
+        if (statement.name) local.set(statement.name.text, ts.isFunctionDeclaration(statement) ? statement.getText(source) : undefined);
+      }
       continue;
     }
     const exported = modifiers?.some(token => token.kind === ts.SyntaxKind.ExportKeyword);

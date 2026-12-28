@@ -30,5 +30,7 @@ test("a removed early exit and a collection write use each revision's line numbe
   assert.equal(outcomeContext([file([exit]), file([write])], 800), "");
   assert.equal(outcomeContext([file([exit, "+  return 'error';"])], 800), "");
   assert.equal(outcomeContext([file([exit, "+ // errors.set(x.id, message);"])], 500), "");
+  assert.equal(outcomeContext([file([exit, " }", " function record(x) {", write])], 500), "");
+  assert.equal(outcomeContext([file([exit, "-}", "+function record(x) {", write])], 500), "");
   assert.equal(outcomeContext([example], 70), "");
 });

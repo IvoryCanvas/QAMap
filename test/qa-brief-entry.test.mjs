@@ -151,3 +151,36 @@ test("a dependency's default export must have a value on both revisions", async 
     assert.equal(await sharedTestEntry(["index.ts"], base, files(1, source)), "");
   }
 });
+
+test("a named default declaration exposes its local name only with an explicit named export", async () => {
+  for (const declaration of ["function Scale(n) { return n; }", "class Scale {}"]) {
+    const files = (n, extra) => snapshot({
+      "index.ts": `import { factor } from './scale.ts'; export function adjust() { return [factor, ${n}]; }`,
+      "scale.ts": `export default ${declaration} ${extra}`,
+    });
+    const named = "export { Scale as factor };";
+    const base = files(0, named);
+    assert.match(await sharedTestEntry(["index.ts"], base, files(1, named)), /import \{ adjust \}/);
+    assert.equal(await sharedTestEntry(["index.ts"], base, files(1, "")), "");
+  }
+});
+
+test("a helper removed only on the target branch is still present at the start of the PR diff", async t => {
+  const fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), "qamap-fork-"));
+  t.after(() => fs.rm(fixtureRoot, { recursive: true, force: true }));
+  for (const dir of ["base", "target", "head"]) {
+    await fs.mkdir(path.join(fixtureRoot, dir));
+    const helper = dir === "target" ? "" : "export function scale(n) { return n * 2; }\n";
+    await fs.writeFile(path.join(fixtureRoot, dir, "amount.ts"),
+      helper + `export function amount(n) { return ${dir === "head" ? "scale(n)" : "n"}; }\n`);
+  }
+  const { repositoryRoot, cleanup } = await materializeFixtureRepo({
+    fixtureRoot, baseCommits: [{ dir: "target", message: "remove scale" }],
+    commits: [{ dir: "head", message: "use scale" }],
+  });
+  t.after(cleanup);
+  const draft = await generateQaDraft(repositoryRoot, { base: "main", head: "HEAD" });
+  const brief = await buildQaBrief(draft, { maxBytes: 8000 });
+  assert.match(brief, /Base \+ head .*import \{ amount \}/);
+  assert.doesNotMatch(brief, /Head only: scale/);
+});
