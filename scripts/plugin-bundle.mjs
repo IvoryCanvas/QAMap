@@ -80,10 +80,44 @@ export function zipFiles(entries) {
   return Buffer.concat([...local, directory, end]);
 }
 
-export async function buildPluginBundles(root, output) {
+function checkOutput(root, output) {
   const relativeOutput = path.relative(root, output);
   assert.ok(relativeOutput.startsWith(`..${path.sep}`) || relativeOutput === "release-artifacts",
     "Output must be outside the checkout or its ignored release-artifacts directory");
+}
+
+// Separate candidate for reviews using evidence already in the conversation.
+// Carry over listing metadata only, never runtime settings or executable files.
+export async function buildClaudeReviewBundle(root, output) {
+  checkOutput(root, output);
+  const { version } = await checkDirectoryPlugin(root);
+  const read = file => readFile(path.join(root, file));
+  assert.equal(JSON.parse(await read(".codex-plugin/plugin.json")).version, version);
+  const { name, displayName, author, repository, license, supportUrl, privacyPolicyUrl, termsOfServiceUrl } =
+    JSON.parse(await read("plugins/claude/.claude-plugin/plugin.json"));
+  const manifest = {
+    name, displayName, version, author, repository, license, supportUrl, privacyPolicyUrl, termsOfServiceUrl,
+    documentationUrl: `${sourceURL}/blob/main/plugins/claude-review/README.md`,
+    description: "Review a supplied QAMap brief for regressions, caller impact and suggested checks. No repository access or test execution.",
+  };
+  const source = "plugins/claude-review";
+  const files = await filesUnder(root, source);
+  assert.deepEqual(files, [`${source}/README.md`, `${source}/skills/qamap-pr-qa/SKILL.md`]);
+  const entries = [
+    [".claude-plugin/plugin.json", Buffer.from(JSON.stringify(manifest, null, 2) + "\n")],
+    [".claude-plugin/icon.svg", await read("plugins/claude/.claude-plugin/icon.svg")],
+    ["LICENSE", await read("plugins/claude/LICENSE")],
+  ];
+  for (const file of files) entries.push([file.slice(source.length + 1), await read(file)]);
+  const bytes = zipFiles(entries);
+  const archive = `qamap-claude-review-${version}.zip`;
+  await mkdir(output, { recursive: true });
+  await writeFile(path.join(output, archive), bytes, { flag: "wx" });
+  return { version, output, archive, sha256: createHash("sha256").update(bytes).digest("hex") };
+}
+
+export async function buildPluginBundles(root, output) {
+  checkOutput(root, output);
   await checkDirectoryPlugin(root);
   const readJson = async file => JSON.parse(await readFile(path.join(root, file), "utf8"));
   const pkg = await readJson("package.json");
@@ -191,6 +225,10 @@ export async function buildPluginBundles(root, output) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
-  assert.ok(args.length === 0 || (args.length === 2 && args[0] === "--output"), "Usage: node scripts/plugin-bundle.mjs [--output DIRECTORY]");
-  console.log(JSON.stringify(await buildPluginBundles(repositoryRoot, path.resolve(args[1] ?? path.join(repositoryRoot, "release-artifacts"))), null, 2));
+  const review = args[0] === "--claude-review";
+  if (review) args.shift();
+  assert.ok(args.length === 0 || (args.length === 2 && args[0] === "--output"),
+    "Usage: node scripts/plugin-bundle.mjs [--claude-review] [--output DIRECTORY]");
+  const build = review ? buildClaudeReviewBundle : buildPluginBundles;
+  console.log(JSON.stringify(await build(repositoryRoot, path.resolve(args[1] ?? path.join(repositoryRoot, "release-artifacts"))), null, 2));
 }

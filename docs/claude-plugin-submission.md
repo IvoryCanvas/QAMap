@@ -15,6 +15,38 @@ commit after the release PR is merged.
 For installation and first-use consent, read the [Claude Code setup guide](claude-code.md)
 ([한국어](ko/claude-code.md)). This document is for maintainers.
 
+## Optional supplied-brief review candidate
+
+If a directory review raises concerns about invoking the local analyzer,
+maintainers can inspect a separate candidate with no analyzer invocation.
+The user selects the skill manually and supplies an existing redacted brief.
+Claude compares the supplied changes, callers and tests, separates fixes
+from regressions and suggests checks. It cannot gather missing evidence.
+Coverage depends on the material supplied. Do not transfer performance
+claims from the automated workflow to this candidate.
+
+```sh
+out=$(mktemp -d)
+pnpm plugin:bundle --claude-review --output "$out"
+unzip -q "$out"/qamap-claude-review-*.zip -d "$out/review"
+claude plugin validate --profile directory --strict "$out/review"
+```
+
+The build prints a SHA-256 digest and refuses to overwrite an archive.
+The ZIP contains one manually invoked skill, its README, the shared icon
+and license, and a manifest with the same version as npm and OpenAI.
+The [review text](../plugins/claude-review/README.md) has no repository
+access instructions. The skill denies common tools during its turn.
+See [Claude Code skill controls](https://code.claude.com/docs/en/skills#configure-skills).
+These instructions and host controls are not a security sandbox.
+
+This opt-in build leaves the default bundles, marketplace and tracked
+`plugins/claude` source unchanged. It does not submit an update or settle
+an appeal. Before choosing a replacement in the portal, check the active
+appeal, verify the displayed version and source, and update the listing
+to explain the manual handoff. The local validator cannot predict the
+directory's decision.
+
 ## Current Status
 
 The management portal showed the plugin as published on 2026-10-02, with
