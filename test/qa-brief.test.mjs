@@ -322,7 +322,8 @@ test("qa brief lists everything it omits when the byte limit is reached", async 
   const { root } = await repository(base, head);
   const output = await brief(root, ["--max-bytes", "4000"]);
   assert.ok(Buffer.byteLength(output) <= 4000, `brief exceeded its limit: ${Buffer.byteLength(output)}`);
-  assert.match(output, /Not everything fits: the files under Not fully shown need their diff read before concluding\./);
+  assert.match(output, /Read diffs for files under Not fully shown\. Report each input's base and head results\./);
+  assert.doesNotMatch(output, /For each changed behavior/);
   assert.match(output, /== Not fully shown \(removed lines appear only in the diff\) ==\n- src\/module\d+\.mjs: /);
   // Every file that is not shown in full is named, and the command shows exactly those source files.
   const hiddenFiles = [...output.matchAll(/^- (src\/module\d+\.mjs): /gm)].map((match) => match[1]);
