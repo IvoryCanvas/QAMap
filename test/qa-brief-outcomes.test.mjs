@@ -42,6 +42,9 @@ test("a removed early exit and a collection write use each revision's line numbe
   assert.equal(outcomeContext([file([exit, "+ // errors.set(x.id, message);"])], 500), "");
   assert.equal(outcomeContext([file([exit, " }", " function record(x) {", write])], 500), "");
   assert.equal(outcomeContext([file([exit, "-}", "+function record(x) {", write])], 500), "");
+  assert.equal(outcomeContext([file([exit, "+  const record = (x) => {", write])], 500), "");
+  const guarded = file([exit, "+  if (fatal(x)) return null;", write]);
+  assert.match(outcomeContext([guarded], 500), /-9\|if .*\n\+13\|if \(fatal\(x\)\) return null;\n\+14\|if .*errors.set/);
   assert.equal(outcomeContext([example], 70), "");
 });
 
@@ -74,24 +77,60 @@ test("a partial brief keeps the original count guard, a new fallback and both co
   ]) assert.equal(outcomeContext([file(other)], 800), "");
 });
 
-test("an added table example keeps its title, call and literal row together within the byte cap", () => {
+test("an added table input is not evidence of the previous result", () => {
   const rows = [
-    "-test('old', () => {});",
     "+test('checks the response body', () => {",
     "+  checkRows([",
-    "+    [SAMPLE, 404],",
     "+    ['café', 200],",
     "+  ]);",
     "+});",
   ];
-  const changes = file(rows, "test", "test/http.test.ts");
-  const note = outcomeContext([changes], 800);
-  assert.match(note, /test\/http\.test\.ts\)\n\+13\|test\(.*\n\+14\|checkRows\(\[\n\+16\|\['café', 200\],/);
-  assert.equal(outcomeContext([changes], Buffer.byteLength(note) - 1), "");
-  for (const other of [
-    file(rows), file(rows, "test", "bad\u2028name.ts"),
-    file([rows[1], rows[2], "+  ]);", rows[4]], "test"),
-    file([rows[1], rows[2], "     [SAMPLE, 404],", rows[4]], "test"),
-    file([rows[1], rows[2], "+    ['x\x1b', 0],"], "test"),
-  ]) assert.equal(outcomeContext([other], 800), "");
+  assert.equal(outcomeContext([file(rows, "test", "test/http.test.ts")], 800), "");
+});
+
+const caller = [
+  "-  const receipt = await store.save(records);",
+  "-  if (!receipt) return 'échec';",
+  "-  return receipt.ids;",
+];
+const attempts = [
+  "+  let queue = records;",
+  "+  for (let retry = 1; retry <= limit; retry++) {",
+  "+    if (expired()) return null;",
+  "+    const rejected = await store.save(queue);",
+  "+    if (!rejected.length || offline) return saved;",
+  "+    queue = rejected;",
+  "+  }",
+];
+
+test("a caller's immediate fallback and replacement retry gates take priority as a complete comparison", () => {
+  const sample = file([" async function save(records) {", ...caller, ...attempts, " }"]);
+  const note = outcomeContext([sample], 800);
+  assert.match(note, /src\/buffer\.mjs\)\n-10\|const receipt = await store.save\(records\);\n-11\|if \(!receipt\) return 'échec';/);
+  assert.match(note, /\+14\|let queue = records;\n\+15\|for \(let retry = 1; retry <= limit; retry\+\+\) \{\n\+16\|if \(expired\(\)\) return null;/);
+  assert.match(note, /\+17\|const rejected = await store.save\(queue\);\n\+18\|if \(!rejected.length \|\| offline\) return saved;\n\+19\|queue = rejected;/);
+  const room = Buffer.byteLength(note);
+  const other = file(["-  if (ids.length < rows.length) return false;"]);
+  assert.equal(outcomeContext([other, sample], room), note);
+  assert.equal(outcomeContext([sample], room - 1), "");
+});
+
+test("retry gates require one contiguous replacement in a single scope and a guard on the call result", () => {
+  const before = file(caller), after = file(attempts);
+  assert.equal(outcomeContext([before, after], 800), "");
+  assert.equal(outcomeContext([{ ...before, hunks: { normal: [...before.hunks.normal, ...after.hunks.normal] } }], 800), "");
+  for (const rows of [
+    [caller[0], "-  if (!other) return null;", ...attempts],
+    [...caller, "   reset();", ...attempts],
+    [...caller, "-}", "+function another() {", ...attempts],
+    [...caller, "+  const run = () => {", ...attempts],
+    [...caller, ...attempts.slice(0, -1)],
+    [...caller, ...attempts.slice(0, 2), "+    doWork();", "+  }"],
+    [...caller, ...attempts.slice(0, 2), "+    if (ready) {", "+      if (ok) return data;", "+    }", "+  }"],
+    [...caller, ...attempts.slice(0, 2), "+    // if (ok) return data;", "+  }"],
+    [...caller, ...attempts.slice(0, 2), "+    /*", "+    if (ok) return data;", "+    */", "+  }"],
+    [...caller, ...attempts.slice(0, 2), "+    if (ok) return 'unsafe\x1b';", "+  }"],
+    [...caller, ...attempts.slice(0, 2), ...Array(32).fill("+    work();"), ...attempts.slice(2)],
+    [...Array(11_995).fill(" // other"), ...caller, ...attempts],
+  ]) assert.equal(outcomeContext([file(rows)], 800), "");
 });
