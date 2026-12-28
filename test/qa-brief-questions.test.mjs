@@ -355,6 +355,7 @@ test("a changed zero return on a product links the computation and the skipped q
   const section = questions(output);
   assert.match(section, /src\/score\.js:4.*product.*line 3.*division.*line 5/);
   assert.match(section, /underflow.*nonzero/i);
+  assert.match(section, /exact zero.*base.*head.*tiny nonzero/i);
   assert.doesNotMatch(section, /confirmed regression|must return/i);
 });
 

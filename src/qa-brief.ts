@@ -212,6 +212,14 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
   ];
   // Optional coverage and module details must never displace a diff, assertion or caller.
   const blobSize = createBlobReader(top, true);
+  // Give every changed behavior its own before/after check. Never buy this
+  // reminder by evicting source lines, related tests or module evidence.
+  const outcomeCoverage = (text: string): string => {
+    const check = "For each changed behavior, report the triggering input, observable base result and head result. Describe new regressions separately.\n";
+    if (Buffer.byteLength(text) + Buffer.byteLength(check) > maxBytes
+      || !files.some(file => file.kind === "source" && !file.binary && (file.added || file.deleted))) return text;
+    return text.replace("\n", () => "\n" + check);
+  };
   const withCoverage = async (text: string, body: RenderedChanges): Promise<string> => {
     if (!headSha || !baseSha) return text;
     const range = `Git diff ${baseSha.slice(0, 12)}...${headSha.slice(0, 12)}.`;
@@ -224,13 +232,13 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
     }
     const covered = note && Buffer.byteLength(note) + 1 <= spare ? text.replace("\n", () => "\n" + note + "\n") : text;
     const remaining = maxBytes - Buffer.byteLength(covered);
-    if (!body.allEdits || remaining < 64) return covered;
+    if (!body.allEdits || remaining < 64) return outcomeCoverage(covered);
     const sizeOf = async (file: string) => Number(await blobSize(`${headSha}:${file}`));
     const modules = await headModuleEvidence(files, usages, tracked, reader, graph, Math.min(remaining, 512), sizeOf);
     const shown = Buffer.byteLength(modules) <= Math.min(remaining, 512) ? modules : "";
     const room = Math.min(768, remaining - Buffer.byteLength(shown));
     const trail = await testImportTrail(files, changed, graph, sizeOf, room).catch(() => "");
-    return covered + shown + trail;
+    return outcomeCoverage(covered + shown + trail);
   };
   const assemble = (body: RenderedChanges, level: Level, questionLimit = 0, assertions = true): string => [...header,
     ...(body.omitted.length || body.partial.size ? ["Not everything fits: the files under Not fully shown need their diff read before concluding.", ""] : []),
