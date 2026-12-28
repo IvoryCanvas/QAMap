@@ -316,8 +316,9 @@ node scripts/agent-bench/authoring-regrade.mjs study.json reviews.json > regrade
 The offline command reads two evaluator-owned JSON files. It never runs
 test code, starts a model or follows paths supplied in the evidence.
 
-- `study.json` contains unique `arms` and `blocks`. Each block has a unique
-  `id` for one pinned case and repetition, plus an array of `runs`. Each run
+- `study.json` contains unique `arms` and `blocks`, plus an evaluator-owned
+  `requiredRegressions` map. Each block has a unique `id` for one pinned
+  case and repetition, a `caseId` shared across repetitions, and an array of `runs`. Each run
   contains a study-wide unique `id`, `arm`, exact `source` and `report` strings,
   the three-stage `receipt` described above, raw Codex `usage` and a boolean
   `compliant`. Before setting it, verify the case, commits, model settings,
@@ -330,21 +331,73 @@ test code, starts a model or follows paths supplied in the evidence.
   edge behavior and supporting citations in that order. All five must pass
   (`11111`). Keep these decisions outside the authoring session.
 
-A qualifying fix needs a reviewed assertion that fails on base alone.
-An additional reviewed regression can fail on both head runs while passing
-on base. Only the regression may use a separately verified exact exception.
+Pin any confirmed regressions against the source revisions before the first
+run. Apply the same IDs in all arms and repetitions. For a retrospective
+change, record the new rubric separately and keep the original files intact.
+To migrate an older study, add `caseId` to every block and one entry per
+case in the top-level map. An explicit empty list means the case has no
+required additional regression. An absent plan or missing case is an error.
+
+```json
+{
+  "requiredRegressions": {
+    "case-one": ["existingCall"],
+    "case-two": []
+  }
+}
+```
+
+For each pinned ID the evaluator reviews **both** pieces of evidence.
+
+1. Verify that the report explains the trigger, base behavior and adverse
+   head behavior. A possible risk or a verdict alone is insufficient. Add a
+   short verbatim excerpt from a top-level `findings`, `impact`, `edge` or
+   `intent` string in the JSON report to the independent review. Use the
+   decoded field text. The evaluator judges the meaning. The script checks
+   the exact report hash, field and excerpt.
+2. Map a distinct reproducing test by name and source line to that ID using
+   the `requirements` and `tests` fields above. It must fail on both head
+   runs and pass on base. Only the regression may use a separately verified
+   exact exception. A different regression cannot satisfy the pinned ID.
+
+For example, the review for a demonstrated `existingCall` may include this
+field alongside the corresponding test mapping.
+
+```json
+{
+  "regressionFindings": {
+    "existingCall": {
+      "field": "edge",
+      "quote": "An empty payload returned false on base and throws on head."
+    }
+  }
+}
+```
+
+For missed findings or missing reproducers, leave the corresponding review
+entry absent. Keep the ID in the study plan. When migrating generic test
+labels, relabel only tests individually confirmed to prove that exact change.
+Keep the test bytes, receipts, report text and five original scores unchanged.
+
+A qualifying fix still needs a reviewed assertion that fails on base alone.
 A stable control or regression alone cannot satisfy a fix task. An action
 that fails on both revisions, a changed test identity or an unstable head
 invalidates the file. Inspect `counts` as observations and `testPass` as
 the reviewed decision. A demonstrated change may still need a product
 decision about intended behavior.
 
-The output includes every run and three common-block summaries. `original`
-reconstructs the strict fix-only gate. Check it against the archived
-decisions before comparing scores. `reviewed` accepts verified mixed
-files, and `assertionsOnly` excludes exception-based evidence. Each
+Each row separates the five original checks (`coreReportPass`), the fix
+test gate (`fixPass`), and per-ID evidence (`regressions`). The final
+`reportPass` and `testPass` require every pinned finding and reproducer,
+respectively. Count only applicable runs in regression detection rates.
+
+The output includes every run and four common-block summaries. `original`
+reconstructs the strict fix-only gate. `optional` reconstructs the previous
+gate that allowed additional regressions without requiring them. Check this
+against the archived decisions. `reviewed` requires every pinned regression,
+and `assertionsOnly` further excludes exception-based evidence. Each
 summary totals only blocks where every planned arm qualified. Raw
 `input_tokens` already includes `cached_input_tokens`. Add only
 `output_tokens` to get the total. A nonzero exit with no reviewed blocks
-means no comparison is available. Matching the minimum rubric does not
-imply identical additional findings.
+means no comparison is available. Report which cases survived each gate.
+A change in eligible cases can change savings even with identical receipts.
