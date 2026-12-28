@@ -8,7 +8,7 @@ import {
   isBenchmarkValidationStructurePath,
   isRepositoryBenchmarkScript,
 } from "./benchmark-paths.js";
-import { collectProjectFiles } from "./fs.js";
+import { collectProjectFilePaths, memoizeProjectScan } from "./fs.js";
 import { collectChangedFiles, resolveBaseRef, resolveMergeBase } from "./git-context.js";
 import type { BaseRefResolution } from "./git-context.js";
 import { TOOL_NAME, VERSION } from "./version.js";
@@ -56,7 +56,12 @@ export interface TestPlanResult {
 
 const maxFilesPerItem = 6;
 
-export async function generateTestPlan(rootInput: string, options: TestPlanOptions = {}): Promise<TestPlanResult> {
+export type TestPlanComparison = Pick<TestPlanResult,
+  "root" | "workspaceRoot" | "base" | "baseResolution" | "head" | "includeWorkingTree" | "changedFiles">;
+
+// Scope selection needs the comparison, but never the root package's commands
+// or checks when another package is selected.
+export async function collectTestPlanComparison(rootInput: string, options: TestPlanOptions = {}): Promise<TestPlanComparison> {
   const root = path.resolve(rootInput);
   const workspaceRoot = options.workspaceRoot ? path.resolve(options.workspaceRoot) : undefined;
   const gitRoot = workspaceRoot ?? root;
@@ -66,13 +71,22 @@ export async function generateTestPlan(rootInput: string, options: TestPlanOptio
   }
 
   const head = options.head ?? "HEAD";
-  const baseResolution = await resolveBaseRef(gitRoot, { explicit: options.base, head });
-  const base = baseResolution.ref;
   const includeWorkingTree = options.includeWorkingTree ?? false;
-  const changedFiles = scopeChangedFiles(
-    await collectChangedFiles(gitRoot, { base, head, includeWorkingTree }),
-    relativeRoot,
-  );
+  const key = JSON.stringify([root, workspaceRoot, options.base, head, includeWorkingTree]);
+  return memoizeProjectScan(`test-comparison\0${key}`, async () => {
+    const baseResolution = await resolveBaseRef(gitRoot, { explicit: options.base, head });
+    const base = baseResolution.ref;
+    const changedFiles = scopeChangedFiles(
+      await collectChangedFiles(gitRoot, { base, head, includeWorkingTree }),
+      relativeRoot,
+    );
+    return { root, workspaceRoot, base, baseResolution, head, includeWorkingTree, changedFiles };
+  });
+}
+
+export async function generateTestPlan(rootInput: string, options: TestPlanOptions = {}): Promise<TestPlanResult> {
+  const { root, workspaceRoot, base, baseResolution, head, includeWorkingTree, changedFiles } =
+    await collectTestPlanComparison(rootInput, options);
   const suggestedCommands = uniqueCommands([
     ...normalizeValidationCommands(options.validationCommands),
     ...commandsForChangedTestEvidence(changedFiles),
@@ -1041,15 +1055,13 @@ async function discoverRelevantPythonTests(
     return [];
   }
 
-  let projectFiles: Awaited<ReturnType<typeof collectProjectFiles>>;
+  let projectFiles: string[];
   try {
-    projectFiles = await collectProjectFiles(root, 4_000);
+    projectFiles = await collectProjectFilePaths(root, 4_000);
   } catch {
     return [];
   }
-  const testFiles = projectFiles
-    .map((file) => file.path)
-    .filter((file) => isPythonTestFile(file) && !isBenchmarkRevisionFixturePath(file));
+  const testFiles = projectFiles.filter((file) => isPythonTestFile(file) && !isBenchmarkRevisionFixturePath(file));
   const ranked = testFiles
     .map((testFile) => ({
       file: testFile,
@@ -1386,6 +1398,13 @@ export async function collectAddedDiffEvidence(
 ): Promise<AddedDiffEvidence> {
   const root = path.resolve(rootInput);
   const workspaceRoot = options.workspaceRoot ? path.resolve(options.workspaceRoot) : undefined;
+  // Planning, draft generation and QA consume the same zero-context hunks.
+  // Keep working-tree, committed and package-scoped comparisons separate.
+  const key = JSON.stringify([root, workspaceRoot, options.base, options.head, options.includeWorkingTree ?? false]);
+  return memoizeProjectScan(`added-diff\0${key}`, () => readAddedDiffEvidence(root, workspaceRoot, options));
+}
+
+async function readAddedDiffEvidence(root: string, workspaceRoot: string | undefined, options: AddedDiffTextOptions): Promise<AddedDiffEvidence> {
   const gitRoot = workspaceRoot ?? root;
   const relativeRoot = workspaceRoot ? toPosixPath(path.relative(workspaceRoot, root)) : "";
   const byFile: AddedDiffEvidence = {};

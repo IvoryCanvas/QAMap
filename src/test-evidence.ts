@@ -177,8 +177,9 @@ export function collectChangedTestContracts(evidence: AddedDiffEvidence): Change
 
 // Keep the source title and one declaration coordinate, never runtime row
 // expansion. TypeScript parses tables and callbacks without importing code.
-function javascriptTestContracts(file: string, text: string, firstLine: number): ChangedTestContract[] {
-  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true,
+function javascriptTestContracts(file: string, text: string, firstLine: number, titlesOnly = false): ChangedTestContract[] {
+  // Both walks descend from the root and pass the source explicitly for coordinates.
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false,
     /\.[cm]?[jt]sx$/i.test(file) ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
   const contracts: ChangedTestContract[] = [];
   const modifiers = new Set(["only", "skip", "todo", "concurrent", "sequential", "fails", "serial", "failing"]);
@@ -198,7 +199,7 @@ function javascriptTestContracts(file: string, text: string, firstLine: number):
         const contract: ChangedTestContract = { file,
           line: firstLine + source.getLineAndCharacterOfPosition(node.getStart(source)).line,
           framework: "javascript", title: normalizeText(literal.title) };
-        const callback = node.arguments.find(argument => ts.isArrowFunction(argument) || ts.isFunctionExpression(argument));
+        const callback = !titlesOnly && node.arguments.find(argument => ts.isArrowFunction(argument) || ts.isFunctionExpression(argument));
         if (callback && (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback))) {
           const assertion = (part: ts.Node): void => {
             if (contract.assertion || ts.isFunctionLike(part)) return;
@@ -294,13 +295,15 @@ export function evaluateFlowCoverageEvidence(
   flow: FlowCoverageInput,
   inventory: TestSuiteInventory,
 ): CoverageEvidence[] {
-  return flow.coverage.map((target) => evaluateCoverageTarget(flow, target, inventory));
+  const relatedFiles = inventory.hasTestSuite && flow.coverage.length ? findRelatedTestFiles(flow, inventory.files) : [];
+  return flow.coverage.map((target) => evaluateCoverageTarget(flow, target, inventory, relatedFiles));
 }
 
 function evaluateCoverageTarget(
   flow: FlowCoverageInput,
   target: CoverageTargetLike,
   inventory: TestSuiteInventory,
+  relatedFiles: TestSuiteEvidenceFile[],
 ): CoverageEvidence {
   if (!inventory.hasTestSuite) {
     return {
@@ -313,7 +316,6 @@ function evaluateCoverageTarget(
     };
   }
 
-  const relatedFiles = findRelatedTestFiles(flow, inventory.files);
   if (relatedFiles.length === 0) {
     return {
       targetTitle: target.title,
@@ -515,7 +517,11 @@ function extractTestNames(text: string, file: string): string[] {
     names.push(normalizeText(literal.title));
     matcher.lastIndex = literal.end;
   }
-  if (isJavaScriptTestFileName(file)) names.push(...javascriptTestContracts(file, text, 1).map(contract => contract.title));
+  // Extra titles from syntax (e.g. it.each) follow the simple matches, which can
+  // already fill the inventory. Assertions are only used for changed contracts.
+  if (isJavaScriptTestFileName(file) && new Set(names).size < 40) {
+    names.push(...javascriptTestContracts(file, text, 1, true).map(contract => contract.title));
+  }
   const pythonMatcher = /^(?:async\s+)?def\s+(test_[\p{L}\p{N}_]+)\s*\(/gmu;
   for (const match of text.matchAll(pythonMatcher)) {
     names.push(normalizeText(match[1].replace(/^test_/, "").replaceAll("_", " ")));
@@ -864,7 +870,7 @@ function normalizeText(value: string): string {
 }
 
 function uniqueStrings(values: string[]): string[] {
-  return values.filter((value, index) => values.indexOf(value) === index);
+  return [...new Set(values)];
 }
 
 function escapeRegExp(value: string): string {
