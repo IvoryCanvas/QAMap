@@ -322,13 +322,13 @@ test("qa brief lists everything it omits when the byte limit is reached", async 
   const { root } = await repository(base, head);
   const output = await brief(root, ["--max-bytes", "4000"]);
   assert.ok(Buffer.byteLength(output) <= 4000, `brief exceeded its limit: ${Buffer.byteLength(output)}`);
-  assert.match(output, /Read diffs for files under Not fully shown\. Report each input's base and head results\./);
+  assert.match(output, /Recover only missing edits below\. Report each input's base and head results/);
   assert.doesNotMatch(output, /For each changed behavior/);
   assert.match(output, /== Not fully shown \(removed lines appear only in the diff\) ==\n- src\/module\d+\.mjs: /);
   // Every file that is not shown in full is named, and the command shows exactly those source files.
   const hiddenFiles = [...output.matchAll(/^- (src\/module\d+\.mjs): /gm)].map((match) => match[1]);
   for (let i = 0; i < 12; i++) assert.ok(output.includes(`### src/module${i}.mjs`) || hiddenFiles.includes(`src/module${i}.mjs`), `module${i} is neither shown nor named`);
-  assert.match(output, /- Show them with: git diff main\.\.\.HEAD -- (?:'src\/module\d+\.mjs' ?)+\n|- Show them with: git diff main\.\.\.HEAD -- <file>\n/);
+  assert.match(output, /- Show them with: git diff main\.\.\.HEAD -U1 --no-ext-diff --no-textconv -- (?:(?:'src\/module\d+\.mjs' ?)+|<file>)\n/);
   await assert.rejects(brief(root, ["--max-bytes", "100"]), /--max-bytes must be an integer of at least 4000/);
 });
 
