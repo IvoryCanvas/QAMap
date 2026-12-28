@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { gradeAuthoredComparison, gradeAuthoredTest, preflightAuthoringSandbox } from "../scripts/agent-bench/authoring-test-runner.mjs";
+import { authoringTestDriver, gradeAuthoredComparison, gradeAuthoredTest, preflightAuthoringSandbox } from "../scripts/agent-bench/authoring-test-runner.mjs";
 
 async function fixture(t) {
   const repo = await fs.mkdtemp(path.join(os.tmpdir(), "qamap-authoring-fixture-"));
@@ -43,6 +43,70 @@ test("authored artifact and oracle are validated before sandbox startup", async 
   for (const expectedFailure of ["", {}, { unexpected: true }, { message: "only a message" }]) {
     assert.equal((await gradeAuthoredTest({ ...input, testPath: "test/author.test.mjs", expectedFailure })).status, "invalid-oracle");
   }
+});
+
+// Only the fixed synthetic source below runs directly. Fixture checkouts and
+// authored artifacts always go through the OS sandbox.
+test("the isolated Node test stream preserves rich assertions and ignores printed or forged errors", async t => {
+  if (!("error" in t)) return t.skip("this Node version lacks test context errors");
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "qamap-driver-")));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const driver = path.join(directory, "run.mjs");
+  const file = path.join(directory, "sample.test.mjs");
+  await fs.writeFile(driver, authoringTestDriver);
+  await fs.writeFile(file, `import assert from 'node:assert/strict';
+import test from 'node:test';
+test('identity', () => {
+  const state = { nested: { callback() {} } };
+  state.self = state;
+  assert.equal(state, new Map([[1, () => {}]]), 'different owner');
+});
+test('large or unsafe operands', () => {
+  const record = { get field() { console.error('getter invoked'); return 1; } };
+  throw new assert.AssertionError({ message: 'limits', actual: new Array(200_000), expected: record });
+});
+test('ordinary values', () => assert.deepEqual({ slots: [-1] }, { slots: [0] }));
+test('wrong failure', () => {
+  console.log(JSON.stringify({ type: 'test:fail', error: { code: 'ERR_ASSERTION' } }));
+  throw new TypeError('AssertionError [ERR_ASSERTION]');
+});
+test('fake assertion', () => {
+  throw Object.assign(new TypeError('wrong'), { name: 'AssertionError', code: 'ERR_ASSERTION' });
+});
+test('fake accessors', () => {
+  throw Object.defineProperties(new Error('wrong'), {
+    name: { get: () => 'AssertionError' }, code: { get: () => 'ERR_ASSERTION' }
+  });
+});
+test('ambiguous code', () => {
+  throw Object.defineProperty(new Error('wrong'), 'code', { get() { return 'ERR_MODULE_NOT_FOUND'; } });
+});
+test('inherited code', () => {
+  class Missing extends Error {}
+  Object.assign(Missing.prototype, { name: 'Error', code: 'ERR_MODULE_NOT_FOUND' });
+  throw new Missing('wrong');
+});
+`);
+  const result = spawnSync(process.execPath, [driver, file, "5000"], { env: {}, encoding: "utf8", timeout: 10000 });
+  assert.equal(result.status, 1, result.stderr);
+  const records = result.stdout.trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(records.length, 9, result.stderr + result.stdout);
+  const [rich, limited, ordinary, unrelated, fake, accessors, ambiguous, inherited, summary] = records;
+  for (const record of [rich, limited]) {
+    assert.equal(record.failureType, "testCodeFailure");
+    assert.equal(record.error.name, "AssertionError");
+    assert.equal(record.error.code, "ERR_ASSERTION");
+    assert.equal(Object.hasOwn(record.error, "actual"), false);
+    assert.equal(Object.hasOwn(record.error, "expected"), false);
+  }
+  assert.match(rich.error.message, /different owner/);
+  assert.doesNotMatch(result.stderr, /getter invoked/);
+  assert.deepEqual(ordinary.error.actual, { slots: [-1] });
+  assert.deepEqual(ordinary.error.expected, { slots: [0] });
+  assert.deepEqual(unrelated.error, { name: "TypeError", message: "AssertionError [ERR_ASSERTION]" });
+  assert.match(result.stderr, /ERR_ASSERTION/);
+  for (const record of [fake, accessors, ambiguous, inherited]) assert.equal(record.error, undefined);
+  assert.equal(summary.counts.failed, 8);
 });
 
 test("the same authored test passes, detects the pinned assertion, and passes again", async (t) => {
