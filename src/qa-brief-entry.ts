@@ -13,33 +13,94 @@ function importName(name: string): boolean {
     && ts.createScanner(ts.ScriptTarget.Latest, false, ts.LanguageVariant.Standard, name).scan() === ts.SyntaxKind.Identifier;
 }
 
-// Read only pinned blobs. A direct path is evidence for a test author, not a
-// guarantee about the loader, transitive dependencies or behavior at runtime.
-async function inspect(file: string, snapshot: Snapshot) {
+async function readSource(file: string, snapshot: Snapshot) {
   if (!(await snapshot.size(file) <= 128 * 1024)) return;
   const lines = await snapshot.read(file);
   if (!lines) return;
   const source = ts.createSourceFile(file, lines.join("\n"), ts.ScriptTarget.Latest, true);
   if ((source as ts.SourceFile & { parseDiagnostics?: readonly ts.Diagnostic[] }).parseDiagnostics?.length) return;
-  const local = new Map<string, string>();
+  return source;
+}
+
+// Only a proven local value satisfies a named import. Conversely, an export
+// we cannot resolve could already supply a name, so don't label it head-only.
+function exportsOf(source: ts.SourceFile) {
+  const local = new Map<string, string | undefined>();
   const names = new Map<string, string>();
-  const imports = new Set<string>();
+  const values = new Set<string>();
+  let uncertain = false;
   for (const statement of source.statements) {
-    if (ts.isImportEqualsDeclaration(statement)) return;
-    if (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) {
-      if (ts.isImportDeclaration(statement)) {
-        const clause = statement.importClause, bindings = clause?.namedBindings;
-        if (clause?.isTypeOnly || (!clause?.name && bindings && ts.isNamedImports(bindings)
-          && bindings.elements.length && bindings.elements.every(item => item.isTypeOnly))) continue;
+    if (ts.isExportDeclaration(statement)) {
+      if (statement.isTypeOnly) continue;
+      if (statement.moduleSpecifier || !statement.exportClause || !ts.isNamedExports(statement.exportClause)) {
+        uncertain = true;
       } else {
-        if (statement.isTypeOnly) continue;
-        if (!statement.moduleSpecifier && statement.exportClause && ts.isNamedExports(statement.exportClause)) {
-          for (const item of statement.exportClause.elements) {
-            if (!item.isTypeOnly && ts.isIdentifier(item.name)) names.set(item.name.text, (item.propertyName ?? item.name).text);
-          }
+        for (const item of statement.exportClause.elements) {
+          if (!item.isTypeOnly) names.set(item.name.text, (item.propertyName ?? item.name).text);
         }
       }
+      continue;
+    }
+    if (ts.isExportAssignment(statement) && !statement.isExportEquals) {
+      if (ts.isIdentifier(statement.expression)) names.set("default", statement.expression.text);
+      else values.add("default");
+      continue;
+    }
+    if (!ts.canHaveModifiers(statement)) continue;
+    const modifiers = ts.getModifiers(statement);
+    if (modifiers?.some(token => token.kind === ts.SyntaxKind.DeclareKeyword)) continue;
+    if (modifiers?.some(token => token.kind === ts.SyntaxKind.DefaultKeyword)) {
+      if (ts.isClassDeclaration(statement) || (ts.isFunctionDeclaration(statement) && statement.body)) values.add("default");
+      continue;
+    }
+    const exported = modifiers?.some(token => token.kind === ts.SyntaxKind.ExportKeyword);
+    const add = (name: string, fn?: ts.Node) => {
+      local.set(name, fn?.getText(source));
+      if (exported) names.set(name, name);
+    };
+    if (ts.isFunctionDeclaration(statement)) {
+      if (statement.name && statement.body) add(statement.name.text, statement);
+    } else if (ts.isVariableStatement(statement)) {
+      const constant = statement.declarationList.flags & ts.NodeFlags.Const;
+      for (const { name, initializer } of statement.declarationList.declarations) {
+        if (ts.isIdentifier(name)) {
+          add(name.text, constant && initializer && (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer)) ? initializer : undefined);
+        } else if (exported) uncertain = true;
+      }
+    } else if (ts.isClassDeclaration(statement) && statement.name) {
+      add(statement.name.text);
+    } else if (exported && (ts.isEnumDeclaration(statement) || ts.isModuleDeclaration(statement))) uncertain = true;
+  }
+  const functions = new Map<string, string>();
+  for (const [name, binding] of names) {
+    if (local.has(binding)) values.add(name);
+    const declaration = local.get(binding);
+    if (declaration && importName(name)) functions.set(name, declaration);
+  }
+  return { functions, values, names, uncertain };
+}
+
+// Read only pinned blobs. A direct path is evidence for a test author, not a
+// guarantee about the loader, transitive dependencies or behavior at runtime.
+function inspector(snapshot: Snapshot) {
+  const dependencies = new Map<string, Set<string> | undefined>();
+  return async (file: string) => {
+    const source = await readSource(file, snapshot);
+    if (!source) return;
+    const exports = exportsOf(source);
+    if (!exports.functions.size) return;
+    const imports = new Map<string, Set<string>>();
+    for (const statement of source.statements) {
+      if (ts.isImportEqualsDeclaration(statement)) return;
+      if (!ts.isImportDeclaration(statement) && !ts.isExportDeclaration(statement)) continue;
       if (!statement.moduleSpecifier) continue;
+      const clause = ts.isImportDeclaration(statement) ? statement.importClause : statement;
+      if (clause?.isTypeOnly) continue;
+      const bindings = ts.isImportDeclaration(statement) ? statement.importClause?.namedBindings : statement.exportClause;
+      const named = bindings && (ts.isNamedImports(bindings) || ts.isNamedExports(bindings)) ? bindings.elements : [];
+      const required = named.filter(item => !item.isTypeOnly).map(item => (item.propertyName ?? item.name).text);
+      if (ts.isImportDeclaration(statement) && statement.importClause?.name) required.push("default");
+      if (named.length && !required.length) continue;
       if (!ts.isStringLiteral(statement.moduleSpecifier)) return;
       const spec = statement.moduleSpecifier.text;
       if (spec.startsWith("node:") && isBuiltin(spec)) continue;
@@ -47,54 +108,54 @@ async function inspect(file: string, snapshot: Snapshot) {
       if (!/^\.{1,2}\//.test(spec) || !sourcePath.test(spec)) return;
       const target = path.posix.join(path.posix.dirname(file), spec);
       if (target.startsWith("../") || imports.size >= 16) return;
-      imports.add(target);
-      continue;
+      const names = imports.get(target) ?? new Set<string>();
+      for (const name of required) names.add(name);
+      imports.set(target, names);
     }
-    if (!ts.isFunctionDeclaration(statement) && !ts.isVariableStatement(statement)) continue;
-    const modifiers = ts.getModifiers(statement);
-    if (modifiers?.some(token => token.kind === ts.SyntaxKind.DefaultKeyword || token.kind === ts.SyntaxKind.DeclareKeyword)) continue;
-    const add = (name: string, node: ts.Node) => {
-      local.set(name, node.getText(source));
-      if (modifiers?.some(token => token.kind === ts.SyntaxKind.ExportKeyword)) names.set(name, name);
-    };
-    if (ts.isFunctionDeclaration(statement)) {
-      if (statement.name && statement.body) add(statement.name.text, statement);
-    } else if (statement.declarationList.flags & ts.NodeFlags.Const) {
-      for (const { name, initializer } of statement.declarationList.declarations) {
-        if (ts.isIdentifier(name) && initializer && (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer))) {
-          add(name.text, initializer);
-        }
+    const dynamic = (node: ts.Node): boolean => ts.isCallExpression(node)
+      && (node.expression.kind === ts.SyntaxKind.ImportKeyword || ts.isIdentifier(node.expression) && node.expression.text === "require")
+      || Boolean(ts.forEachChild(node, dynamic));
+    if (dynamic(source)) return;
+    for (const [target, required] of imports) {
+      if (!required.size) {
+        if (!Number.isFinite(await snapshot.size(target))) return;
+        continue;
       }
+      if (!dependencies.has(target)) {
+        if (dependencies.size >= 32) return;
+        const dependency = await readSource(target, snapshot);
+        dependencies.set(target, dependency && exportsOf(dependency).values);
+      }
+      const values = dependencies.get(target);
+      for (const name of required) if (!values?.has(name)) return;
     }
-  }
-  const dynamic = (node: ts.Node): boolean => ts.isCallExpression(node)
-    && (node.expression.kind === ts.SyntaxKind.ImportKeyword || ts.isIdentifier(node.expression) && node.expression.text === "require")
-    || Boolean(ts.forEachChild(node, dynamic));
-  if (!local.size || dynamic(source)) return;
-  for (const target of imports) if (!Number.isFinite(await snapshot.size(target))) return;
-  const functions = new Map<string, string>();
-  for (const [name, binding] of names) {
-    const declaration = local.get(binding);
-    if (declaration && importName(name)) functions.set(name, declaration);
-  }
-  return { functions, imports: imports.size };
+    return { ...exports, imports: imports.size };
+  };
 }
 
 export async function sharedTestEntry(files: string[], base: Snapshot, head: Snapshot): Promise<string> {
   let best: { cost: number; text: string } | undefined;
+  const inspectHead = inspector(head), inspectBase = inspector(base);
   const candidates = files.filter(file => sourcePath.test(file) && !file.startsWith("../")
     && path.posix.normalize(file) === file && !path.posix.isAbsolute(file));
   for (const file of candidates.slice(0, 24)) {
-    const after = await inspect(file, head).catch(() => undefined);
-    if (!after?.functions.size) continue;
-    const before = await inspect(file, base).catch(() => undefined);
+    const after = await inspectHead(file).catch(() => undefined);
+    if (!after) continue;
+    const before = await inspectBase(file).catch(() => undefined);
     if (!before) continue;
     for (const [name, declaration] of after.functions) {
       const original = before.functions.get(name);
       if (!original || original === declaration) continue;
       const cost = before.imports + after.imports;
       if (!best || cost < best.cost) {
-        best = { cost, text: `Base + head (static, repo root): import { ${name} } from './${file}' // Check other imports on both\n` };
+        const added = before.uncertain ? [] : [...after.functions.keys()].filter(key => !before.names.has(key));
+        let list = "";
+        for (const key of added) {
+          if (list && list.length + key.length > 64) { list += ", …"; break; }
+          list += (list ? ", " : "") + key;
+        }
+        const caution = list ? `\nHead only: ${list}. Test via shared export.` : " // Check other imports on both";
+        best = { cost, text: `Base + head (static, repo root): import { ${name} } from './${file}'${caution}\n` };
       }
       if (!cost) return best.text;
     }
