@@ -89,7 +89,18 @@ export async function discoverRepositoryPaths(
 }
 
 export function createRepositoryTextReader(root: string, skipped: DiscoveryGap[], maxBytes: number) {
-  const directories = new Map<string, DiscoverySkipReason | undefined>();
+  // Concurrent siblings share the in-flight parent check as well as its result.
+  const directories = new Map<string, Promise<DiscoverySkipReason | undefined>>();
+  const inspect = async (parent: string): Promise<DiscoverySkipReason | undefined> => {
+    try {
+      const stat = await fs.lstat(path.join(root, parent));
+      if (stat.isSymbolicLink()) return "symlink";
+      if (!stat.isDirectory()) return "unreadable";
+      if (await fs.lstat(path.join(root, parent, ".git")).then(() => true, () => false)) return "nested-repository";
+    } catch {
+      return "unreadable";
+    }
+  };
   return async (file: string): Promise<string | undefined> => {
     if (!file || path.isAbsolute(file) || file.split("/").some((part) => part === ".." || part === ".")) {
       skipped.push({ path: "<invalid-path>", reason: "invalid-path" });
@@ -98,21 +109,8 @@ export function createRepositoryTextReader(root: string, skipped: DiscoveryGap[]
     let parent = "";
     for (const part of file.split("/").slice(0, -1)) {
       parent = parent ? `${parent}/${part}` : part;
-      if (!directories.has(parent)) {
-        let reason: DiscoverySkipReason | undefined;
-        try {
-          const stat = await fs.lstat(path.join(root, parent));
-          if (stat.isSymbolicLink()) reason = "symlink";
-          else if (!stat.isDirectory()) reason = "unreadable";
-          else if (await fs.lstat(path.join(root, parent, ".git")).then(() => true, () => false)) {
-            reason = "nested-repository";
-          }
-        } catch {
-          reason = "unreadable";
-        }
-        directories.set(parent, reason);
-      }
-      const reason = directories.get(parent);
+      if (!directories.has(parent)) directories.set(parent, inspect(parent));
+      const reason = await directories.get(parent);
       if (reason) {
         skipped.push({ path: file, reason });
         return undefined;

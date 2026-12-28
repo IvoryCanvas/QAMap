@@ -73,7 +73,7 @@ export function collectBriefBindings(file: string, lines: string[]): BriefBindin
   const bound = bindBriefSource(file, lines);
   if (!bound) return undefined;
   const { source, checker } = bound;
-  const structure = collectSourceStructure(file, lines.join("\n"));
+  const structure = collectSourceStructure(file, source);
   const lineOf = (node: ts.Node): number => source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
   // Index coordinates identify eligible module declarations, but only their
   // actual AST nodes identify bindings. A parameter or local can share a name

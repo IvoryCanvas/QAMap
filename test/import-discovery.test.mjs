@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { promises as fs } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { createRepositoryTextReader } from "../dist/repository-discovery.js";
 import { collectProjectFilePaths, collectProjectFiles, withProjectScanMemo } from "../dist/fs.js";
 import { buildReverseImportIndex, findImportingSurfaces } from "../dist/import-graph.js";
 import { formatAgentQaDraft, formatMarkdownQaDraft, generateQaDraft } from "../dist/qa.js";
@@ -235,4 +237,23 @@ test("one analysis run shares walks and import graphs while a later run sees edi
   await put(root, "src/page.tsx", "import { value1 } from './file-01'; export const page = value1;");
   const edited = await withProjectScanMemo(() => buildReverseImportIndex(root));
   assert.deepEqual([...edited.importsOf.get("src/page.tsx")], ["src/file-01.ts"]);
+});
+
+test("parallel siblings share directory checks and never read nested repository contents", async t => {
+  const root = await repository(t, false);
+  for (const name of ["src/a.ts", "src/b.ts", "src/nested/c.ts", "src/nested/d.ts", "src/nested/.git"]) {
+    await put(root, name, "fixture");
+  }
+  const skipped = [];
+  const read = createRepositoryTextReader(root, skipped, 100);
+  const check = t.mock.method(fs, "lstat");
+  const answers = await Promise.all(["src/a.ts", "src/b.ts", "src/nested/c.ts", "src/nested/d.ts"].map(read));
+  assert.deepEqual(answers, ["fixture", "fixture", undefined, undefined]);
+  const paths = check.mock.calls.map(call => path.relative(root, call.arguments[0]));
+  for (const dir of ["src", path.join("src", "nested")]) {
+    assert.equal(paths.filter(p => p === dir).length, 1);
+    assert.equal(paths.filter(p => p === path.join(dir, ".git")).length, 1);
+  }
+  assert.deepEqual(skipped.map(gap => gap.reason), ["nested-repository", "nested-repository"]);
+  assert.equal(paths.some(p => /[cd]\.ts$/.test(p)), false);
 });

@@ -149,15 +149,25 @@ async function buildReverseImportIndexUncached(
   const importsOf = new Map<string, Set<string>>();
   let parsedSources = 0;
 
+  // Read ahead only while every pending file could still fit under the source
+  // limit. Consume in inventory order so cache blocks and graph edges stay stable.
+  const pending: Promise<string | undefined>[] = [];
+  let issued = 0;
   for (const file of sourceFiles) {
     if (parsedSources >= maxGraphFiles) {
       skipped.push({ path: file, reason: "source-limit" });
       continue;
     }
-    const text = await readText(file);
+    while (issued < sourceFiles.length && pending.length < 32 && parsedSources + pending.length < maxGraphFiles) {
+      const read = readable(sourceFiles[issued++]);
+      read.catch(() => undefined);
+      pending.push(read);
+    }
+    const text = await pending.shift()!;
     if (text === undefined) continue;
     parsedSources++;
-    const hash = fingerprints[fingerprints.length - 1][1];
+    const hash = createHash("sha256").update(text).digest("hex");
+    fingerprints.push([file, hash]);
     const old = oldBlocks.get(file);
     let block: ImportBlock;
     if (sameContext && old?.hash === hash) {
