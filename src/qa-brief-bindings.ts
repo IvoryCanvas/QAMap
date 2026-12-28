@@ -10,7 +10,7 @@ export interface BriefReferenceBinding {
   start: number;
   owner?: string;
   call: boolean;
-  declaration?: { name: string; line: number; endLine: number; start: number; topLevel: boolean; callable: boolean };
+  declaration?: { name: string; line: number; endLine: number; start: number; topLevel: boolean; callable: boolean; factoryResult?: boolean };
   imported?: SymbolImport;
   typeOnly?: true;
 }
@@ -18,9 +18,19 @@ export interface BriefReferenceBinding {
 export interface BriefTestBody {
   title: string;
   titleLine: number;
+  start: number;
+  end: number;
   firstLine: number;
   lastLine: number;
   asyncThrowAssertions: Set<number>;
+}
+
+interface BriefTestCall {
+  start: number;
+  end: number;
+  firstLine: number;
+  lastLine: number;
+  body?: BriefTestBody;
 }
 
 export interface BriefBindings {
@@ -29,7 +39,8 @@ export interface BriefBindings {
   defaultObjectMembers?: Set<string>;
   references: BriefReferenceBinding[];
   assertionLines: Set<number>;
-  avaTests?: BriefTestBody[];
+  staticModules: string[];
+  testRunner?: { calls: BriefTestCall[]; node: boolean };
 }
 
 const nodeAssertionMethods = new Set([
@@ -68,7 +79,10 @@ export function collectBriefBindings(file: string, lines: string[]): BriefBindin
   // actual AST nodes identify bindings. A parameter or local can share a name
   // and line with a module declaration without belonging to that declaration.
   const moduleDeclarations = new Set<ts.Node>();
+  const staticModules: string[] = [];
   for (const statement of source.statements) {
+    if ((ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) && statement.moduleSpecifier
+      && ts.isStringLiteral(statement.moduleSpecifier)) staticModules.push(statement.moduleSpecifier.text);
     const declarations = ts.isVariableStatement(statement) ? [...statement.declarationList.declarations] : [statement];
     for (const declaration of declarations) if ((ts.isVariableDeclaration(declaration) || ts.isFunctionDeclaration(declaration)
       || ts.isClassDeclaration(declaration) || ts.isInterfaceDeclaration(declaration) || ts.isTypeAliasDeclaration(declaration))
@@ -248,6 +262,9 @@ export function collectBriefBindings(file: string, lines: string[]): BriefBindin
           ...(defaultImport && call && member ? { defaultObjectCall: true } : {}),
           ...(declaration && !imported ? { declaration: { name: node.text, line: lineOf(declaration), endLine: source.getLineAndCharacterOfPosition(declaration.getEnd() - 1).line + 1,
             start: declaration.getStart(source), topLevel: !!topLevel,
+            ...(topLevel && ts.isVariableDeclaration(declaration) && ts.isVariableDeclarationList(declaration.parent)
+              && (declaration.parent.flags & ts.NodeFlags.Const) && declaration.initializer && ts.isCallExpression(declaration.initializer)
+              ? { factoryResult: true } : {}),
             callable: ts.isFunctionDeclaration(declaration) || ts.isClassDeclaration(declaration) || ts.isVariableDeclaration(declaration) && !!declaration.initializer
               && (ts.isArrowFunction(declaration.initializer) || ts.isFunctionExpression(declaration.initializer)) } } : {}) });
       }
@@ -260,47 +277,74 @@ export function collectBriefBindings(file: string, lines: string[]): BriefBindin
     const exposed = exposedDefaults.get(ref.imported.module);
     if (exposed?.has(undefined) || exposed?.has(ref.member)) delete ref.defaultObjectCall;
   }
-  const avaTests = collectAvaTestBodies(source, checker, lineOf);
-  return { structure, esExports, defaultObjectMembers: defaultObjectMembers(), references, assertionLines, ...(avaTests ? { avaTests } : {}) };
+  const testRunner = collectTestRunner(source, checker, lineOf);
+  return { structure, esExports, staticModules, defaultObjectMembers: defaultObjectMembers(), references, assertionLines, ...(testRunner ? { testRunner } : {}) };
 }
 
-// Recognize declarations through AVA's imported binding and immutable aliases.
+// Recognize declarations through test runner imports and immutable aliases.
 // A name or a call outside the callback cannot establish test ownership.
-function collectAvaTestBodies(source: ts.SourceFile, checker: ts.TypeChecker,
-  lineOf: (node: ts.Node) => number): BriefTestBody[] | undefined {
-  const runners = new Set<ts.Symbol>();
+function collectTestRunner(source: ts.SourceFile, checker: ts.TypeChecker,
+  lineOf: (node: ts.Node) => number): BriefBindings["testRunner"] {
+  type Runner = "ava" | "node:test";
+  const runners = new Map<ts.Symbol, Runner>();
   for (const statement of source.statements) {
-    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) || statement.moduleSpecifier.text !== "ava") continue;
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+    const kind = statement.moduleSpecifier.text;
     const clause = statement.importClause;
-    const runner = clause?.name && !clause.isTypeOnly ? checker.getSymbolAtLocation(clause.name) : undefined;
-    if (runner) runners.add(runner);
+    if ((kind !== "ava" && kind !== "node:test") || !clause || clause.isTypeOnly) continue;
+    const runner = clause.name && checker.getSymbolAtLocation(clause.name);
+    if (runner) runners.set(runner, kind);
+    if (kind === "node:test" && clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+      for (const entry of clause.namedBindings.elements) {
+        if (entry.isTypeOnly || !["test", "it", "default"].includes((entry.propertyName ?? entry.name).text)) continue;
+        const symbol = checker.getSymbolAtLocation(entry.name);
+        if (symbol) runners.set(symbol, kind);
+      }
+    }
   }
   if (!runners.size) return undefined;
 
-  const modifiers = new Set(["failing", "only", "serial", "skip"]);
-  const isRunner = (expression: ts.Expression): boolean => {
-    while (ts.isPropertyAccessExpression(expression) && modifiers.has(expression.name.text)) expression = expression.expression;
+  const runnerKind = (expression: ts.Expression): Runner | undefined => {
+    let avaOnly = false;
+    while (ts.isPropertyAccessExpression(expression)) {
+      const modifier = expression.name.text;
+      if (modifier === "serial" || modifier === "failing") avaOnly = true;
+      else if (modifier !== "only" && modifier !== "skip") return undefined;
+      expression = expression.expression;
+    }
     const symbol = ts.isIdentifier(expression) ? checker.getSymbolAtLocation(expression) : undefined;
-    return symbol !== undefined && runners.has(symbol);
+    const kind = symbol && runners.get(symbol);
+    return avaOnly && kind !== "ava" ? undefined : kind;
   };
-  const tests: BriefTestBody[] = [];
+  const calls: BriefTestCall[] = [];
   const visit = (node: ts.Node): void => {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && ts.isVariableDeclarationList(node.parent)
       && (node.parent.flags & ts.NodeFlags.Const) !== 0 && node.initializer) {
       const value = node.initializer;
-      const alias = ts.isConditionalExpression(value) ? isRunner(value.whenTrue) && isRunner(value.whenFalse) : isRunner(value);
-      const symbol = alias ? checker.getSymbolAtLocation(node.name) : undefined;
-      if (symbol) runners.add(symbol);
+      const kind = runnerKind(ts.isConditionalExpression(value) ? value.whenTrue : value);
+      if (kind && (!ts.isConditionalExpression(value) || runnerKind(value.whenFalse) === kind)) {
+        const symbol = checker.getSymbolAtLocation(node.name);
+        if (symbol) runners.set(symbol, kind);
+      }
     }
-    if (ts.isExpressionStatement(node) && ts.isCallExpression(node.expression)
-      && node.expression.arguments.length === 2 && isRunner(node.expression.expression)) {
-      const [title, callback] = node.expression.arguments;
-      if (title && ts.isStringLiteralLike(title) && callback && (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback))) {
+    const statement = ts.isExpressionStatement(node) ? node.expression : undefined;
+    const expression = statement && ts.isAwaitExpression(statement) ? statement.expression : statement;
+    const call = expression && ts.isCallExpression(expression) ? expression : undefined;
+    const kind = call && runnerKind(call.expression);
+    if (call && kind) {
+      // Even an unrecognised nested title or callback must not supply
+      // evidence to an enclosing test through its title or options.
+      const range: BriefTestCall = { start: call.getStart(source), end: call.getEnd(), firstLine: lineOf(call),
+        lastLine: source.getLineAndCharacterOfPosition(call.getEnd() - 1).line + 1 };
+      calls.push(range);
+      const title = call.arguments[0], callback = call.arguments.at(-1);
+      if ((call.arguments.length === 2 || (kind === "node:test" && call.arguments.length === 3))
+        && title && ts.isStringLiteralLike(title) && callback && (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback))) {
         const body = callback.body;
         const parameter = callback.parameters[0]?.name;
         const receiver = parameter && ts.isIdentifier(parameter) ? checker.getSymbolAtLocation(parameter) : undefined;
         const asyncThrowAssertions = new Set<number>();
-        if (receiver) {
+        if (receiver && kind === "ava") {
           const collectAssertions = (child: ts.Node): void => {
             if (ts.isCallExpression(child) && ts.isPropertyAccessExpression(child.expression)) {
               const access = child.expression;
@@ -326,11 +370,13 @@ function collectAvaTestBodies(source: ts.SourceFile, checker: ts.TypeChecker,
           const after = source.text.slice(statementEnd, newline === -1 ? undefined : newline).trimStart();
           if (after && !after.startsWith("//")) lastLine--;
         }
-        if (firstLine <= lastLine) tests.push({ title: title.text, titleLine: lineOf(title), firstLine, lastLine, asyncThrowAssertions });
+        if (firstLine <= lastLine) range.body = { title: title.text, titleLine: lineOf(title), start: body.getStart(source), end: body.getEnd(),
+          firstLine, lastLine, asyncThrowAssertions };
       }
     }
     ts.forEachChild(node, visit);
   };
   visit(source);
-  return tests;
+  // The innermost containing call owns each position.
+  return { calls: calls.reverse(), node: [...runners.values()].includes("node:test") };
 }

@@ -8,7 +8,7 @@ import type { QaDraftResult } from "./qa.js";
 import type { RepositoryIndexBlock } from "./repository-index.js";
 import { bindBriefSource, comparedBaseLines } from "./qa-brief-syntax.js";
 import { stateCacheSignals } from "./qa-brief-state.js";
-import { collectBriefBindings, type BriefBindings, type BriefTestBody } from "./qa-brief-bindings.js";
+import { collectBriefBindings, type BriefBindings } from "./qa-brief-bindings.js";
 import { isJavaScriptTestFileName } from "./test-file-paths.js";
 import { controlFlowQuestions, type GuardBoundary, type ReviewQuestionDraft } from "./qa-review-questions.js";
 import { boundaryAssertions, forwardedBoundaryCall } from "./qa-review-assertions.js";
@@ -211,6 +211,7 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
     ...renderChangedTestContracts(result, shownTests, focusBudget),
   ];
   // Optional coverage and module details must never displace a diff, assertion or caller.
+  const blobSize = createBlobReader(top, true);
   const withCoverage = async (text: string, body: RenderedChanges): Promise<string> => {
     if (!headSha || !baseSha) return text;
     const range = `Git diff ${baseSha.slice(0, 12)}...${headSha.slice(0, 12)}.`;
@@ -224,8 +225,12 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
     const covered = note && Buffer.byteLength(note) + 1 <= spare ? text.replace("\n", () => "\n" + note + "\n") : text;
     const remaining = maxBytes - Buffer.byteLength(covered);
     if (!body.allEdits || remaining < 64) return covered;
-    const modules = await headModuleEvidence(files, usages, tracked, reader, graph);
-    return Buffer.byteLength(modules) <= Math.min(remaining, 512) ? covered + modules : covered;
+    const sizeOf = async (file: string) => Number(await blobSize(`${headSha}:${file}`));
+    const modules = await headModuleEvidence(files, usages, tracked, reader, graph, Math.min(remaining, 512), sizeOf);
+    const shown = Buffer.byteLength(modules) <= Math.min(remaining, 512) ? modules : "";
+    const room = Math.min(768, remaining - Buffer.byteLength(shown));
+    const trail = await testImportTrail(files, changed, graph, sizeOf, room).catch(() => "");
+    return covered + shown + trail;
   };
   const assemble = (body: RenderedChanges, level: Level, questionLimit = 0, assertions = true): string => [...header,
     ...(body.omitted.length || body.partial.size ? ["Not everything fits: the files under Not fully shown need their diff read before concluding.", ""] : []),
@@ -1221,7 +1226,7 @@ function createReader(top: string, headSha?: string): Reader {
 
 // One `git cat-file --batch` process serves every read; a process per file costs
 // more than the read itself in large repositories.
-function createBlobReader(top: string): (spec: string) => Promise<string | undefined> {
+function createBlobReader(top: string, sizeOnly = false): (spec: string) => Promise<string | undefined> {
   let child: ChildProcess | undefined;
   let buffer: Buffer = Buffer.alloc(0);
   const pending: Array<(text: string | undefined) => void> = [];
@@ -1233,6 +1238,11 @@ function createBlobReader(top: string): (spec: string) => Promise<string | undef
       if (newline < 0) return;
       const header = /^\S+ (\S+) (\d+)$/.exec(buffer.subarray(0, newline).toString());
       if (!header) { buffer = buffer.subarray(newline + 1); pending.shift()!(undefined); continue; }
+      if (sizeOnly) {
+        buffer = buffer.subarray(newline + 1);
+        pending.shift()!(header[1] === "blob" ? header[2] : undefined);
+        continue;
+      }
       const size = Number(header[2]);
       if (buffer.length < newline + 2 + size) return;
       const body = buffer.subarray(newline + 1, newline + 1 + size);
@@ -1243,7 +1253,7 @@ function createBlobReader(top: string): (spec: string) => Promise<string | undef
   };
   return (spec) => new Promise((resolve) => {
     if (!child) {
-      child = spawn("git", ["-c", "core.quotePath=false", "cat-file", "--batch"], { cwd: top, stdio: ["pipe", "pipe", "ignore"] });
+      child = spawn("git", ["-c", "core.quotePath=false", "cat-file", sizeOnly ? "--batch-check" : "--batch"], { cwd: top, stdio: ["pipe", "pipe", "ignore"] });
       child.stdout!.on("data", (chunk: Buffer) => { buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk; drain(); });
       child.on("close", () => { child = undefined; for (const settle of pending.splice(0)) settle(undefined); });
       child.on("error", () => undefined);
@@ -1293,7 +1303,99 @@ async function grepSymbols(top: string, headSha: string | undefined, symbols: st
 // refers to the changed declaration or to an unrelated symbol of the same name.
 // Expose only static facts relevant to importing the code under test. Never
 // include arbitrary manifest fields or infer the runtime's loader behavior.
-async function nearestPackageType(file: string, tracked: Set<string>, read: Reader): Promise<string> {
+// Follow only explicit JS paths at the compared head. This does not evaluate
+// modules, infer package entry points or claim that runtime loading succeeds.
+type BlobSize = (file: string) => Promise<number>;
+async function staticImportCount(root: string, tracked: Set<string>, graph: ModuleGraph, sizeOf: BlobSize): Promise<number> {
+  const pending = new Set([root]);
+  let bytes = 0;
+  for (const file of pending) {
+    const size = await sizeOf(file);
+    if (!Number.isFinite(size) || (bytes += size) > 96 * 1024) return 0;
+    const parsed = await graph.syntax(file);
+    if (!parsed) return 0;
+    for (const spec of parsed.staticModules) {
+      if (!/^\.{1,2}\/[\w./-]{1,140}\.m?js$/.test(spec)) return 0;
+      const target = path.posix.join(path.posix.dirname(file), spec);
+      if (!tracked.has(target) || target.startsWith("../")) return 0;
+      pending.add(target);
+      if (pending.size > 16) return 0;
+    }
+  }
+  return pending.size - 1;
+}
+
+// A changed test may exercise a second public export that reaches the changed
+// module through several files. Follow only explicit, bound default imports
+// used at call sites. Edges in one file need not be on the same runtime path.
+async function testImportTrail(files: DiffFile[], changed: Map<string, Set<number>>, graph: ModuleGraph,
+  sizeOf: BlobSize, budget: number): Promise<string> {
+  const valid = (file: string) => /^[\w./-]{1,140}\.m?js$/.test(file);
+  const sources = new Set(files.filter(f => f.kind === "source" && !f.status.startsWith("D") && valid(f.path)).map(f => f.path));
+  if (budget < 160 || !sources.size) return "";
+  const loaded = new Set<string>();
+  let bytes = 0;
+  const load = async (file: string) => {
+    if (!loaded.has(file)) {
+      if (loaded.size >= 16 || bytes > 96 * 1024) return;
+      const size = await sizeOf(file);
+      if (!Number.isFinite(size) || (bytes += size) > 96 * 1024) return;
+      loaded.add(file);
+    }
+    return graph.syntax(file);
+  };
+  const resolve = (from: string, spec: string) => {
+    if (!/^\.{1,2}\//.test(spec) || !valid(spec)) return;
+    const file = graph.resolve(from, spec, true);
+    return file && valid(file) && file === path.posix.join(path.posix.dirname(from), spec) ? file : undefined;
+  };
+  const starts = new Map<string, string[]>();
+  for (const test of files) {
+    if (test.kind !== "test" || !valid(test.path) || !changed.get(test.path)?.size) continue;
+    const parsed = await load(test.path);
+    for (const ref of parsed?.references.slice(0, 512) ?? []) {
+      if (!ref.call || ref.typeOnly || !ref.member || ref.imported?.imported !== "*" || !changed.get(test.path)?.has(ref.line)) continue;
+      const barrel = resolve(test.path, ref.imported.module);
+      if (!barrel) continue;
+      const entries = (await load(barrel))?.esExports.filter(e => e.exported === ref.member);
+      if (entries?.length !== 1 || entries[0].local !== "default" || !entries[0].module) continue;
+      const start = resolve(barrel, entries[0].module);
+      if (!start || sources.has(start) || starts.has(start)) continue;
+      starts.set(start, [`${test.path}:${ref.line} ${ref.name}.${ref.member}`, `${barrel}:${entries[0].line}`]);
+      if (starts.size >= 12) break;
+    }
+    if (starts.size >= 12 || loaded.size >= 16) break;
+  }
+  // A public entry point can also be an intermediate step for another
+  // export. Keep the visited set local to its starting test call.
+  for (const [start, origin] of starts) {
+    const queue = new Map([[start, origin]]);
+    for (const [file, steps] of queue) {
+      const parsed = await load(file);
+      if (!parsed?.esExports.some(e => e.exported === "default")) continue;
+      const calls = new Map<string, { name: string; lines: Set<number> }>();
+      for (const ref of parsed.references) {
+        if (!ref.call || ref.typeOnly || ref.member || ref.imported?.imported !== "default") continue;
+        const target = resolve(file, ref.imported.module);
+        if (!target || queue.has(target)) continue;
+        const group = calls.get(target) ?? { name: ref.name, lines: new Set<number>() };
+        if (group.name === ref.name && group.lines.size < 4) group.lines.add(ref.line);
+        calls.set(target, group);
+      }
+      for (const [target, group] of calls) {
+        const next = [...steps, `${file}:${[...group.lines].join(",")} ${group.name}`];
+        if (sources.has(target)) {
+          if (steps.length === 2 || !(await load(target))?.esExports.some(e => e.exported === "default")) continue;
+          const trail = `\nStatic import trail from a changed test (file links, not a runtime trace):\n  ${[...next, target].join(" -> ")}\n`;
+          if (Buffer.byteLength(trail) <= budget) return trail;
+        } else if (queue.size < 16 && next.length < 9) queue.set(target, next);
+      }
+    }
+  }
+  return "";
+}
+
+async function nearestPackageType(file: string, tracked: Set<string>, read: Reader, notes: Set<string>): Promise<string> {
   for (let dir = path.posix.dirname(file); ; dir = path.posix.dirname(dir)) {
     const manifest = path.posix.join(dir, "package.json");
     if (tracked.has(manifest)) {
@@ -1302,6 +1404,12 @@ async function nearestPackageType(file: string, tracked: Set<string>, read: Read
       try {
         const value = JSON.parse(text);
         if (!value || typeof value !== "object" || Array.isArray(value)) return "";
+        for (const key of ["main", "module"]) {
+          const entry = value[key];
+          if (typeof entry !== "string" || !/^(?:\.\/)?(?:build|dist)\/[\w/-]{1,96}(?:\.[\w-]+)*\.[cm]?js$/.test(entry)) continue;
+          const target = path.posix.join(dir, entry);
+          if (target !== file && tracked.has(target)) notes.add(`  ${manifest} ${key}=${target} (separate build entry; check imports and distinguish current impact from impact after rebuild)`);
+        }
         if (!Object.hasOwn(value, "type")) return manifest + " type absent";
         if (value.type === "module" || value.type === "commonjs") return manifest + " type=" + value.type;
       } catch { /* A malformed package boundary still shadows its parent. */ }
@@ -1312,7 +1420,7 @@ async function nearestPackageType(file: string, tracked: Set<string>, read: Read
 }
 
 async function headModuleEvidence(files: DiffFile[], usages: Map<string, SymbolUsage[]>, tracked: Set<string>,
-  read: Reader, graph: ModuleGraph): Promise<string> {
+  read: Reader, graph: ModuleGraph, budget: number, sizeOf: BlobSize): Promise<string> {
   const targets = new Map<string, Set<string>>();
   const add = (file: string, names: string[]) => {
     if (!/^[\w./-]{1,140}\.[cm]?js$/.test(file) || !tracked.has(file)) return;
@@ -1330,6 +1438,7 @@ async function headModuleEvidence(files: DiffFile[], usages: Map<string, SymbolU
   }
 
   const rows: string[] = [];
+  const notes = new Set<string>();
   for (const [file, names] of targets) {
     const parsed = await graph.syntax(file);
     if (!parsed) continue;
@@ -1347,10 +1456,20 @@ async function headModuleEvidence(files: DiffFile[], usages: Map<string, SymbolU
       if (identifier.test(name) && parsed.defaultObjectMembers?.has(name)) labels.push("default object member " + name);
     }
     if (!labels.length) continue;
-    const pkg = await nearestPackageType(file, tracked, read);
+    const pkg = await nearestPackageType(file, tracked, read, notes);
     rows.push("  " + file + " — " + labels.slice(0, 3).join(", ") + (pkg ? " (" + pkg + ")" : ""));
   }
-  return rows.length ? "\nHead module evidence (static):\n" + rows.join("\n") + "\n" : "";
+  if (!rows.length) return "";
+  let text = "\nHead module evidence (static):\n" + rows.join("\n") + "\n";
+  if (Buffer.byteLength(text) + 64 > budget) return text;
+  // Optional details never displace export names, package type or the diff.
+  for (const file of targets.keys()) {
+    if (!rows.some(row => row.startsWith(`  ${file} — `))) continue;
+    const count = await staticImportCount(file, tracked, graph, sizeOf).catch(() => 0);
+    if (count) notes.add(`  ${file}: static ESM paths resolve to ${count} tracked local file${count === 1 ? "" : "s"}`);
+  }
+  for (const note of notes) if (Buffer.byteLength(text + note + "\n") <= budget) text += note + "\n";
+  return text;
 }
 
 interface Binding { names: string[]; namespace?: string; spec: string; statementLine: number; reexport: boolean; star: boolean }
@@ -1488,6 +1607,15 @@ function parseBindings(lines: string[]): Binding[] {
 
 type Verdict = "match" | "unknown" | "mismatch";
 interface BindingSite { verdict: Verdict; owner?: string; call?: boolean }
+// A title or options expression can call the target on the same line as
+// the test. Only the bound callback body supplies evidence for node:test.
+function outsideNodeTest(parsed: BriefBindings, start: number): boolean {
+  const runner = parsed.testRunner;
+  if (!runner?.node) return false;
+  const body = runner.calls.find(call => call.start <= start && start < call.end)?.body;
+  return !body || start < body.start || start >= body.end;
+}
+
 async function bindingSites(graph: ModuleGraph, file: string, name: string, targets: Set<string>, hitText: string,
   hitLine?: number, targetName = name, start?: number): Promise<BindingSite[]> {
   if (/\.[cm]?[jt]sx?$/.test(file)) {
@@ -1503,6 +1631,7 @@ async function bindingSites(graph: ModuleGraph, file: string, name: string, targ
     const parsed = await graph.syntax(file);
     if (!parsed) return [{ verdict: "unknown" }];
     const references = parsed.references.filter(reference => (hitLine === undefined || reference.line === hitLine)
+      && (!isTestPath(file.toLowerCase()) || (!reference.typeOnly && !outsideNodeTest(parsed, reference.start)))
       && (start === undefined || reference.start === start)
       && (reference.name === name || reference.member === name));
     if (!references.length) return [{ verdict: parsed.structure.gaps.some(gap => /parse-error|metadata-limit/.test(gap.kind)) ? "unknown" : "mismatch" }];
@@ -1667,8 +1796,8 @@ async function collectUsages(top: string, headSha: string | undefined, files: Di
         const lines = await read(hitFile);
         const seen = new Set<number>();
         for (const hit of confirmed) {
-          const entry = lines ? testUse(hitFile, lines, hit.line, hit.name, parsed?.avaTests) : { file: hitFile, titleLine: hit.line, title: "", hitLine: hit.line, lines: [{ line: hit.line, text: hit.text }] };
-          if (seen.has(entry.titleLine)) continue;
+          const entry = lines ? testUse(hitFile, lines, hit.line, hit.name, parsed?.testRunner) : { file: hitFile, titleLine: hit.line, title: "", hitLine: hit.line, lines: [{ line: hit.line, text: hit.text }] };
+          if (!entry || seen.has(entry.titleLine)) continue;
           seen.add(entry.titleLine);
           usage.tests.push(entry);
         }
@@ -1716,9 +1845,9 @@ async function collectUsages(top: string, headSha: string | undefined, files: Di
     // A non-call use may reassign or expose a CommonJS binding.
     const resolved = new Map<string, TestUse[] | undefined>();
     const exposed = new Set(parsed.references.filter(ref => ref.imported && !ref.call).map(ref => ref.name));
-    for (const { call, line, name, member, imported, typeOnly } of parsed.references) {
+    for (const { call, line, start, name, member, imported, typeOnly } of parsed.references) {
       if (!call || !imported || typeOnly || exposed.has(name) || !addedByFile.get(file.path)?.has(line)
-        || !genericSymbols.has((member ?? name).toLowerCase())) continue;
+        || !genericSymbols.has((member ?? name).toLowerCase()) || outsideNodeTest(parsed, start)) continue;
       const requested = imported.imported === "*" ? member : member ? undefined : imported.imported;
       if (!requested) continue;
       const key = JSON.stringify([imported.module, requested]);
@@ -1743,15 +1872,41 @@ async function collectUsages(top: string, headSha: string | undefined, files: Di
       if (!caller.owner || !ownerHits.has(caller.owner)) continue;
       const seen = new Set<string>();
       const targets = new Set([caller.file]);
-      for (const hit of ownerHits.get(caller.owner)!.filter((entry) => isTestPath(entry.file.toLowerCase()) && !bindingPattern.test(entry.text))) {
-        if (caller.tests.length >= 12) break;
-        const verdict = await bindingVerdict(graph, hit.file, caller.owner, targets, hit.text, hit.line);
-        if (verdict === "mismatch" || verdict === "unknown" && /\.[cm]?[jt]sx?$/.test(hit.file)) continue;
-        const lines = await read(hit.file);
-        const entry = lines ? testUse(hit.file, lines, hit.line, caller.owner, (await graph.syntax(hit.file))?.avaTests) : undefined;
-        if (!entry || seen.has(`${entry.file}:${entry.titleLine}`)) continue;
+      const addTest = async (file: string, line: number, name: string): Promise<void> => {
+        const lines = await read(file);
+        const entry = lines ? testUse(file, lines, line, name, (await graph.syntax(file))?.testRunner) : undefined;
+        if (!entry || seen.has(`${entry.file}:${entry.titleLine}`)) return;
         seen.add(`${entry.file}:${entry.titleLine}`);
         caller.tests.push(entry);
+      };
+      const hits = ownerHits.get(caller.owner)!.filter(entry => isTestPath(entry.file.toLowerCase()));
+      for (const hit of hits) {
+        if (caller.tests.length >= 12) break;
+        if (bindingPattern.test(hit.text)) continue;
+        const verdict = await bindingVerdict(graph, hit.file, caller.owner, targets, hit.text, hit.line);
+        if (verdict === "mismatch" || verdict === "unknown" && /\.[cm]?[jt]sx?$/.test(hit.file)) continue;
+        await addTest(hit.file, hit.line, caller.owner);
+      }
+      // The caller's name may appear only in a named import. Follow its bound
+      // local calls in that file without searching the repository for the alias.
+      const checked = new Set<string>();
+      for (const hit of hits) {
+        if (caller.tests.length >= 12 || checked.size >= 48) break;
+        if (checked.has(hit.file) || !/\.[cm]?[jt]sx?$/.test(hit.file)) continue;
+        if (!/\bas\b/.test(hit.text) && !hit.text.trimEnd().endsWith(caller.owner)) continue;
+        checked.add(hit.file);
+        const parsed = await graph.syntax(hit.file);
+        if (!parsed) continue;
+        const resolved = new Map<string, boolean>();
+        for (const { call, member, name, imported, line, start, typeOnly } of parsed.references) {
+          if (caller.tests.length >= 12) break;
+          if (!call || member || typeOnly || name === caller.owner || imported?.imported !== caller.owner || outsideNodeTest(parsed, start)) continue;
+          if (!resolved.has(imported.module)) {
+            const found = await graph.origins(graph.resolve(hit.file, imported.module, true), caller.owner, true);
+            resolved.set(imported.module, !found.unresolved && found.values.size === 1 && found.values.has(`${caller.file}\0${caller.owner}`));
+          }
+          if (resolved.get(imported.module)) await addTest(hit.file, line, name);
+        }
       }
     }
     result.set(usage.file, [...(result.get(usage.file) ?? []), usage]);
@@ -1800,7 +1955,7 @@ async function collectCallees(top: string, headSha: string | undefined, files: D
               if (declaration) target = { file: originFile, name: originName, line: declaration.line, endLine: declaration.endLine };
             }
           }
-        } else if (reference.declaration?.callable) target = { file: file.path, ...reference.declaration };
+        } else if (reference.declaration?.callable || reference.declaration?.factoryResult) target = { file: file.path, ...reference.declaration };
         const identity = target ? `definition\0${target.file}\0${target.name}\0${target.line}`
           : unresolvedImport ? `import\0${unresolvedImport}\0${name}`
             : reference.declaration ? `local\0${reference.declaration.start}` : `unbound\0${name}`;
@@ -1809,8 +1964,14 @@ async function collectCallees(top: string, headSha: string | undefined, files: D
         if (target) {
           const text = (target.file === file.path ? lines : await read(target.file))?.[target.line - 1] ?? "";
           const hit = { file: target.file, line: target.line, text };
-          const body = await shortBody(read, hit, target.endLine);
-          file.calls.push({ name, definition: `${target.file}:${target.line}| ${clip(text)}`, ...(body ? { body } : {}) });
+          // A call initializer is visible, but its returned implementation is unknown.
+          const initializer = reference.declaration?.factoryResult;
+          const excerpt = initializer && target.endLine && target.endLine <= target.line + 10
+            ? lines?.slice(target.line, target.endLine) : undefined;
+          const body = !initializer ? await shortBody(read, hit, target.endLine)
+            : excerpt?.length && Buffer.byteLength(excerpt.join("\n")) <= 600
+              ? excerpt.map((text, index) => ({ line: hit.line + 1 + index, text })) : undefined;
+          file.calls.push({ name, definition: `${initializer ? "local initializer " : ""}${target.file}:${target.line}| ${clip(text)}`, ...(body ? { body } : {}) });
         } else if (unresolvedImport) file.calls.push({ name, definition: `imported from '${safeText(unresolvedImport)}' (module location not resolved)` });
         else file.calls.push({ name, unresolvedAt: reference.line });
       }
@@ -1983,8 +2144,8 @@ async function collectRelatedTests(top: string, headSha: string | undefined, fil
     for (const hit of found) {
       const lines = await read(hit.file);
       if (!lines) continue;
-      const entry = testUse(hit.file, lines, hit.line, undefined, (await graph.syntax(hit.file))?.avaTests);
-      if (!entry.title || seen.has(`${entry.file}:${entry.titleLine}`)) continue;
+      const entry = testUse(hit.file, lines, hit.line, undefined, (await graph.syntax(hit.file))?.testRunner);
+      if (!entry?.title || seen.has(`${entry.file}:${entry.titleLine}`)) continue;
       seen.add(`${entry.file}:${entry.titleLine}`);
       tests.push(entry);
       if (tests.length >= 8) break;
@@ -2158,18 +2319,21 @@ async function ownerFromText(read: Reader, file: string, line: number): Promise<
   return undefined;
 }
 
-function testUse(file: string, lines: string[], hitLine: number, name?: string, avaTests?: BriefTestBody[]): TestUse {
-  const avaTest = avaTests?.find(test => test.firstLine <= hitLine && hitLine <= test.lastLine);
-  if (avaTests && !avaTest) {
+function testUse(file: string, lines: string[], hitLine: number, name?: string, runner?: BriefBindings["testRunner"]): TestUse | undefined {
+  const callAt = (line: number) => runner?.calls.find(call => call.firstLine <= line && line <= call.lastLine);
+  const call = callAt(hitLine);
+  const testBody = call?.body && call.body.firstLine <= hitLine && hitLine <= call.body.lastLine ? call.body : undefined;
+  if (runner && !testBody) {
+    if (runner.node) return undefined;
     return { file, titleLine: hitLine, title: "", hitLine, lines: [{ line: hitLine, text: lines[hitLine - 1] ?? "" }] };
   }
-  let titleLine = avaTest?.titleLine ?? hitLine;
-  let title = avaTest?.title ?? "";
-  if (!avaTest) for (let index = hitLine - 1; index >= Math.max(0, hitLine - 400); index--) {
+  let titleLine = testBody?.titleLine ?? hitLine;
+  let title = testBody?.title ?? "";
+  if (!testBody) for (let index = hitLine - 1; index >= Math.max(0, hitLine - 400); index--) {
     const match = testTitlePattern.exec(lines[index] ?? "");
     if (match) { titleLine = index + 1; title = match[2] ?? match[3] ?? match[4] ?? match[5] ?? ""; break; }
   }
-  if (!avaTest && !title) {
+  if (!testBody && !title) {
     for (let index = hitLine - 1; index >= Math.max(0, hitLine - 400); index--) {
       const match = groupTitlePattern.exec(lines[index] ?? "");
       if (match) { titleLine = index + 1; title = match[2] ?? ""; break; }
@@ -2179,14 +2343,15 @@ function testUse(file: string, lines: string[], hitLine: number, name?: string, 
   let callLine = hitLine;
   const namePattern = name ? new RegExp(`(?<![\\w$'"\`])${name.replace(/\$/g, "\\$")}\\s*(?:\\(|\\.|<)`) : undefined;
   if (namePattern && !namePattern.test(stripStrings(lines[hitLine - 1] ?? ""))) {
-    for (let index = hitLine; index < Math.min(avaTest?.lastLine ?? lines.length, hitLine + 40); index++) {
-      if (!avaTest && testTitlePattern.test(lines[index] ?? "") && index + 1 !== hitLine) break;
+    for (let index = hitLine; index < Math.min(testBody?.lastLine ?? lines.length, hitLine + 40); index++) {
+      if (testBody && callAt(index + 1) !== call) continue;
+      if (!testBody && testTitlePattern.test(lines[index] ?? "") && index + 1 !== hitLine) break;
       if (namePattern.test(stripStrings(lines[index] ?? ""))) { callLine = index + 1; break; }
     }
   }
   // Keep the connected unit: call, the locals derived from it, and assertions using them.
-  let end = Math.min(avaTest?.lastLine ?? lines.length, callLine + 60);
-  if (!avaTest) for (let index = callLine; index < end; index++) if (testTitlePattern.test(lines[index] ?? "")) { end = index; break; }
+  let end = Math.min(testBody?.lastLine ?? lines.length, callLine + 60);
+  if (!testBody) for (let index = callLine; index < end; index++) if (testTitlePattern.test(lines[index] ?? "")) { end = index; break; }
   const derived = new Set<string>();
   const declared = /^\s*(?:const|let|var)\s+(?:\{([^}]*)\}|\[([^\]]*)\]|([A-Za-z_$][\w$]*))\s*=/;
   const addDeclared = (text: string): void => {
@@ -2201,9 +2366,10 @@ function testUse(file: string, lines: string[], hitLine: number, name?: string, 
   const uses = (text: string): boolean => [...derived].some((id) => new RegExp(`(?<![\\w$.])${id.replace(/\$/g, "\\$")}(?![\\w$])`).test(text));
   const assertions: number[] = [];
   for (let index = callLine; index < end; index++) {
+    if (testBody && callAt(index + 1) !== call) continue;
     const text = lines[index] ?? "";
     if (uses(text) && declared.test(text) && picked.size < 5) { picked.set(index + 1, text); addDeclared(text); continue; }
-    if (assertionPattern.test(text) || avaTest?.asyncThrowAssertions.has(index + 1)) assertions.push(index + 1);
+    if (assertionPattern.test(text) || testBody?.asyncThrowAssertions.has(index + 1)) assertions.push(index + 1);
   }
   const related = assertions.filter((line) => uses(lines[line - 1] ?? "") || (namePattern?.test(stripStrings(lines[line - 1] ?? "")) ?? false));
   for (const line of [...related, ...assertions.filter((line) => !related.includes(line))].slice(0, related.length ? Math.min(3, related.length) : 2)) {
@@ -2375,7 +2541,10 @@ function compactReferences(usages: Map<string, SymbolUsage[]>, budget: number): 
 
 function renderChanges(files: DiffFile[], usages: Map<string, SymbolUsage[]>, level: Level, budget: number, changed: Map<string, Set<number>> = new Map()): RenderedChanges {
   const listedCommits = new Set<string>();
-  const rendered = files.map((file) => renderFile(file, usages.get(file.path) ?? [], level, listedCommits, changed));
+  // Mixed code and docs: keep the nearby heading and edits without long unrelated sections.
+  const docsLevel = level.context === "full" && files.some(file => file.kind === "source")
+    ? { ...level, context: "normal" as const } : level;
+  const rendered = files.map((file) => renderFile(file, usages.get(file.path) ?? [], file.kind === "docs" ? docsLevel : level, listedCommits, changed));
   const grouped = groupRepeatedBlocks(rendered.map((block) => block.lines));
   const completeSources: string[] = [];
   const lines: string[] = ["== Changes =="];

@@ -426,3 +426,114 @@ test("default import aliases share member writes only for the same imported obje
   assert.doesNotMatch(section, /^ +test\/(?:replaced|named|exposed)\.js:/m);
   assert.match(section, /test\/untouched\.js:6/);
 });
+
+
+test("node:test keeps multiline and aliased test titles inside their own callbacks", async () => {
+  const output = await brief({
+    "src/core.ts": exported,
+    "test/view.test.ts": source(
+      "import { test as check, it } from 'node:test';",
+      "import { normalize } from '../src/core';",
+      "it('unrelated', () => assert.equal(1, 1));",
+      "function helper(raw) { return normalize(raw); }",
+      "check(",
+      "  'lowercases a label',",
+      "  { timeout: 400 },",
+      "  () => {",
+      "    const label = normalize(' X ');",
+      "    assert.equal(label, 'x');",
+      "  });",
+      "it('neighbor', () => assert.equal(label, 'other'));",
+      "function shadow(check) { check('local', () => normalize('unused')); }"),
+  }, { "src/core.ts": changedExport });
+  const section = block(output, "src/core.ts");
+  assert.match(section, /view\.test\.ts:6 "lowercases a label"/);
+  assert.match(section, /10\| assert\.equal\(label, 'x'\)/);
+  assert.doesNotMatch(section, /unrelated|neighbor|"(?:local|other)"|'other'/);
+});
+
+test("nested node:test calls own their callback but not title or options references", async () => {
+  const output = await brief({
+    "src/core.ts": exported,
+    "test/nested.test.ts": source("import test from 'node:test';", "import { normalize } from '../src/core';",
+      "test('outer', async () => {",
+      "  await test('inner', () => {",
+      "    assert.equal(normalize(' X '), 'x');",
+      "  });",
+      "  assert.equal('outer-only', 'outer-only');",
+      "});"),
+    "test/option.test.ts": source("import test from 'node:test';", "import { normalize } from '../src/core';",
+      "test('container', async () => {",
+      "  await test('skip this', { skip: !!normalize('skip') }, () => {});",
+      "  await test(normalize('name'), () => {});",
+      "});"),
+  }, { "src/core.ts": changedExport });
+  const section = block(output, "src/core.ts");
+  assert.match(section, /nested\.test\.ts:4 "inner"/);
+  assert.doesNotMatch(section, /option\.test\.ts|outer-only|"outer"/);
+});
+
+test("a type import or a helper after node:test cannot supply a test for the changed function", async () => {
+  const output = await brief({
+    "src/core.ts": exported,
+    "test/type.test.ts": source("import type { normalize } from '../src/core';", "type Shape = typeof normalize;"),
+    "test/helper.test.ts": source("import test from 'node:test';", "import { normalize } from '../src/core';",
+      "test('adds two numbers', () => assert.equal(1 + 1, 2));",
+      "function helper(raw) { return normalize(raw); }"),
+  }, { "src/core.ts": changedExport });
+  assert.match(output, /Changed declarations with collected test references: 0\/1/);
+  assert.doesNotMatch(block(output, "src/core.ts"), /adds two numbers|normalize: collected test references/);
+});
+
+test("a changed call to a factory result shows its local initializer without guessing the returned implementation", async () => {
+  const core = source("const build = expected => value => typeof value === expected;",
+    "const isText = build('string');",
+    "const kind = (lookup => input => {",
+    "  return lookup.get(input);",
+    "})(new Map());",
+    "export function accepts(value) { return !!value; }");
+  const output = await brief({ "src/core.js": core }, {
+    "src/core.js": core.replace("!!value", "isText(value) && kind(value) !== undefined"),
+  });
+  const section = block(output, "src/core.js");
+  assert.match(section, /calls isText: local initializer .*core.js:2\| const isText = build\('string'\)/);
+  assert.match(section, /calls kind: local initializer .*core.js:3\|/);
+  assert.match(section, /4\| +return lookup.get\(input\)/);
+  assert.doesNotMatch(section, /calls (?:isText|kind): binding not resolved/);
+});
+
+test("node:test uses the awaited body and excludes same-line options and helper-only modules", async () => {
+  const output = await brief({
+    "src/core.ts": exported,
+    "test/import.test.ts": source("import test from 'node:test';", "import { normalize } from '../src/core';",
+      "function helper(x) { return normalize(x); }"),
+    "test/options.test.ts": source("import test from 'node:test';", "import { normalize } from '../src/core';",
+      "test('unrelated option', { skip: !!normalize('x') }, () => {});",
+      "await test('awaited call', () => assert.equal(normalize(' X '), 'x'));"),
+  }, { "src/core.ts": changedExport });
+  const section = block(output, "src/core.ts");
+  assert.match(section, /options\.test\.ts:4 "awaited call"/);
+  assert.doesNotMatch(section, /import\.test\.ts|unrelated option/);
+});
+
+test("an added call to a generic caller outside node:test does not count as a downstream test", async () => {
+  const program = source("import test from 'node:test';", "import { render } from '../src/view';",
+    "test('other', () => assert.equal(1, 1));");
+  const output = await brief({
+    "src/core.ts": exported,
+    "src/view.ts": source("import { normalize } from './core';", "export function render(value) { return normalize(value); }"),
+    "test/render.test.ts": program,
+  }, { "src/core.ts": changedExport, "test/render.test.ts": program + source("function helper(x) { return render(x); }") });
+  assert.match(output, /Changed declarations with collected test references: 0\/1/);
+  assert.doesNotMatch(block(output, "src/core.ts"), /test\/render\.test\.ts/);
+});
+
+test("a multiline alias of the changed function's caller is followed inside node:test", async () => {
+  const output = await brief({
+    "src/core.ts": exported,
+    "src/view.ts": source("import { normalize } from './core';", "export function display(value) { return normalize(value); }"),
+    "test/view.test.ts": source("import test from 'node:test';", "import { display", " as show } from '../src/view';",
+      "test('formatted', () => assert.equal(show(' X '), 'x'));"),
+  }, { "src/core.ts": changedExport });
+  assert.match(block(output, "src/core.ts"), /view\.test\.ts:4 "formatted"/);
+});

@@ -392,3 +392,65 @@ test("CommonJS properties are not ES exports and anonymous defaults have no loca
   assert.doesNotMatch(output, /value\.cjs — |default default/);
   assert.match(output, /value\.mjs — default\n/);
 });
+
+test("optional module evidence follows only explicit local static ESM paths and identifies separate build entries", async () => {
+  const core = "import { clean } from './clean.js';\nexport function convert(x) { return clean(x); }\n";
+  const base = {
+    "package.json": '{"type":"module","main":"./build/index.js","module":"../../do-not-print.js"}',
+    "build/index.js": "export const published = true;\n",
+    "src/core.js": core,
+    "src/clean.js": "export { clean } from './utils.js';\n",
+    "src/utils.js": "import './clean.js';\nexport function clean(x) { return x.trim(); }\n",
+  };
+  const change = { "src/core.js": core.replace("clean(x)", "clean(x).toLowerCase()") };
+  const run = await fixture(base, change);
+  const output = await run(8000);
+  assert.match(output, /src\/core.js .*named convert .*type=module/);
+  assert.match(output, /src\/core.js: static ESM paths resolve to 2 tracked local files/);
+  assert.match(output, /package.json main=build\/index.js .*separate.*rebuild/);
+  assert.doesNotMatch(output, /do-not-print/);
+  for (const dependency of ["import 'left-pad';", "export * from './missing.js';", "import './utils';", "//" + "x".repeat(96 * 1024)]) {
+    const uncertain = await fixture({ ...base, "src/utils.js": dependency + "\n" + base["src/utils.js"] }, change);
+    assert.doesNotMatch(await uncertain(8000), /static ESM paths resolve/);
+  }
+});
+
+test("mixed diffs keep the changed documentation lines with nearby context and omit distant prose", async () => {
+  const doc = ["# Source", "distant prose", "", "other", "details", "details", "", "## Value", "old value", ""].join("\n");
+  const run = await fixture({ "src/value.js": "export const value = 1;\n", "docs/guide.md": doc },
+    { "src/value.js": "export const value = 2;\n", "docs/guide.md": doc.replace("old value", "new value") });
+  const output = await run(8000);
+  assert.match(output, /8\|## Value\n-9\|old value\n\+9\|new value/);
+  assert.doesNotMatch(output, /distant prose/);
+});
+
+test("a changed sibling test call can expose a bounded import trail back to the changed module", async () => {
+  const base = {
+    "src/key.js": "export default function key(v) { return v; }\n",
+    "src/public.js": "import key from './key.js';\nexport default function encode(v) { return key(v); }\n",
+    "src/list.js": "import convert from './public.js';\nexport default function list(v) { if (!v) return convert(0);\n  return convert(v); }\n",
+    "src/index.js": "export {default as encode} from './public.js';\nexport {default as batch} from './list.js';\n",
+    "test/api.js": "import * as api from '../src/index.js';\nit('value', () => {\n  assert.ok(api.encode('a'));\n});\n",
+  };
+  const head = {
+    "src/key.js": base["src/key.js"].replace("return v;", "return v.trim();"),
+    "test/api.js": base["test/api.js"].replace("  assert.ok(api.encode('a'));",
+      "  assert.equal(api.encode(' a'), 'a');\n  assert.equal(api.batch(' b'), 'b');"),
+  };
+  const run = await fixture(base, head);
+  const result = await run(8000);
+  assert.match(result, /Static import trail.*not a runtime trace/);
+  assert.match(result, /test\/api.js:4 api.batch.*src\/index.js:2.*src\/list.js:2,3 convert.*src\/public.js:2 key.*src\/key.js/);
+  assert.ok(Buffer.byteLength(result) <= 8000);
+  for (const variant of [
+    { "src/list.js": "import convert from './public.js';\nexport default function list(v, convert) { return convert(v); }\n" },
+    { "src/list.js": base["src/list.js"].replace("./public.js", "./list.js") },
+    { "src/public.ts": "export default function spare() {}\n" },
+    { "src/list.js": base["src/list.js"].replace("./public.js", "./missing.js") },
+  ]) {
+    const other = await fixture({ ...base, ...variant }, head);
+    assert.doesNotMatch(await other(8000), /Static import trail/);
+  }
+  const unchanged = await fixture({ ...base, "test/api.js": head["test/api.js"] }, { "src/key.js": head["src/key.js"] });
+  assert.doesNotMatch(await unchanged(8000), /Static import trail/);
+});

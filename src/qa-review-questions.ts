@@ -27,7 +27,7 @@ const relational = new Set([
 const excerpt = (value: string): string => Array.from(value).length > 140 ? `${Array.from(value).slice(0, 137).join("")}...` : value;
 
 // Only named lexical owners establish identity; do not equate unrelated callbacks.
-function owner(node: ts.Node): string | undefined {
+function owner(node: ts.Node, propertyFunctions = false): string | undefined {
   const names: string[] = [];
   for (let parent = node.parent; parent; parent = parent.parent) {
     if (ts.isFunctionLike(parent)) {
@@ -35,6 +35,8 @@ function owner(node: ts.Node): string | undefined {
       if (name) names.unshift(name.getText());
       else if ((ts.isArrowFunction(parent) || ts.isFunctionExpression(parent))
         && ts.isVariableDeclaration(parent.parent) && ts.isIdentifier(parent.parent.name)) names.unshift(parent.parent.name.text);
+      else if (propertyFunctions && ts.isPropertyAssignment(parent.parent) && ts.isIdentifier(parent.parent.name))
+        names.unshift(parent.parent.name.text);
       else return undefined;
     } else if (ts.isClassDeclaration(parent)) {
       if (!parent.name) return undefined;
@@ -86,12 +88,129 @@ function lengthGuard(node: ts.IfStatement, { source, checker }: BriefSnapshot, t
     context, declaration: fn, alias, synchronous: !fn.asteriskToken && !fn.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword) };
 }
 
-function exits(snapshot: BriefSnapshot, changed: ReadonlySet<number>): { guards: Exit[]; throws: Exit[] } {
+// Compare direct accesses on the same named parameter, not property names from
+// unrelated objects. Only flag a predicate guarding the fallback of a return.
+function fallbackRead(file: string, before: BriefSnapshot, after: BriefSnapshot, added: Set<number>): ReviewQuestionDraft | undefined {
+  const prior = new Map<string, Set<string>>();
+  const visitFunctions = ({ source, checker }: BriefSnapshot, base: boolean): ReviewQuestionDraft | undefined => {
+    for (const statement of source.statements) {
+      const declaration = ts.isVariableStatement(statement) && statement.declarationList.declarations.length === 1
+        ? statement.declarationList.declarations[0] : undefined;
+      const fn = ts.isFunctionDeclaration(statement) ? statement : declaration?.initializer;
+      const name = declaration?.name ?? (ts.isFunctionDeclaration(statement) ? statement.name : undefined);
+      if (!fn || !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn) || ts.isFunctionDeclaration(fn)) || !fn.body
+        || !name || !ts.isIdentifier(name) || checker.getSymbolAtLocation(name)?.declarations?.length !== 1) continue;
+      const params = new Map<ts.Symbol, Set<string>>();
+      for (const [i, parameter] of fn.parameters.entries()) {
+        if (!ts.isIdentifier(parameter.name)) continue;
+        const symbol = checker.getSymbolAtLocation(parameter.name);
+        if (symbol?.declarations?.length !== 1) continue;
+        const key = JSON.stringify([name.text, i, parameter.name.text]);
+        if (base) prior.set(key, new Set());
+        const accesses = prior.get(key);
+        if (accesses) params.set(symbol, accesses);
+      }
+      if (!params.size) continue;
+      const visit = (node: ts.Node): ReviewQuestionDraft | undefined => {
+        if (!base && ts.isFunctionLike(node)) return;
+        if ((!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) || !ts.isIdentifier(node.expression))
+          return ts.forEachChild(node, visit);
+        const symbol = checker.getSymbolAtLocation(node.expression);
+        const reads = symbol && params.get(symbol);
+        if (!reads) return ts.forEachChild(node, visit);
+        if (base) {
+          const parent = node.parent;
+          if (ts.isDeleteExpression(parent) || (ts.isBinaryExpression(parent) && parent.left === node
+            && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken)) return ts.forEachChild(node, visit);
+          reads.add(ts.isPropertyAccessExpression(node) ? node.name.text
+            : ts.isStringLiteralLike(node.argumentExpression) ? node.argumentExpression.text : "*");
+          return ts.forEachChild(node, visit);
+        }
+        if (!ts.isPropertyAccessExpression(node) || node.questionDotToken || reads.has("*") || reads.has(node.name.text)) return;
+        const line = source.getLineAndCharacterOfPosition(node.name.getStart(source)).line + 1;
+        const call = node.parent, gate = call.parent;
+        if (!added.has(line) || !ts.isCallExpression(call) || call.arguments.length !== 1 || call.arguments[0] !== node
+          || !ts.isIdentifier(call.expression) || !ts.isBinaryExpression(gate) || gate.left !== call
+          || gate.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandToken) return;
+        let current: ts.Node = gate;
+        while (ts.isParenthesizedExpression(current.parent)) current = current.parent;
+        const fallback = current.parent;
+        if (!ts.isBinaryExpression(fallback) || fallback.right !== current || fallback.operatorToken.kind !== ts.SyntaxKind.BarBarToken) return;
+        current = fallback;
+        while (ts.isParenthesizedExpression(current.parent) || (ts.isBinaryExpression(current.parent)
+          && [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken].includes(current.parent.operatorToken.kind)))
+          current = current.parent;
+        if (!ts.isReturnStatement(current.parent) && current !== fn.body) return;
+        const member = excerpt(`${node.expression.text}.${node.name.text}`);
+        return { key: ["fallback-read", file, name.text, member, String(line)],
+          observation: `A new fallback condition reads ${member} at ${file}:${line} before evaluating the rest of the condition.`,
+          question: "Could a getter cause side effects or throw on an input that previously skipped this read?",
+          next: "Compare base and head for that input. Test any new failure separately from the intended fix.",
+        };
+      };
+      const question = visit(fn.body);
+      if (question) return question;
+    }
+  };
+  visitFunctions(before, true);
+  return visitFunctions(after, false);
+}
+
+interface ProductExit { key: string; line: number; product: number; division: number; end: number }
+
+// Only connect adjacent statements using the same binding. In particular an
+// ordinary zero check on one input is not evidence of a rounded product.
+function productExit(node: ts.IfStatement, { source, checker }: BriefSnapshot): ProductExit | undefined {
+  const condition = node.expression;
+  if (node.elseStatement || !ts.isBlock(node.parent) || !ts.isBinaryExpression(condition)
+    || condition.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken) return;
+  const branch = ts.isBlock(node.thenStatement) && node.thenStatement.statements.length === 1
+    ? node.thenStatement.statements[0] : node.thenStatement;
+  if (!ts.isReturnStatement(branch)) return;
+  const [name, zero] = ts.isIdentifier(condition.left) ? [condition.left, condition.right] : [condition.right, condition.left];
+  if (!ts.isIdentifier(name) || !ts.isNumericLiteral(zero) || zero.text !== "0") return;
+  const symbol = checker.getSymbolAtLocation(name);
+  const declaration = symbol?.valueDeclaration;
+  if (!declaration || !ts.isVariableDeclaration(declaration) || !ts.isIdentifier(declaration.name)
+    || !ts.isVariableDeclarationList(declaration.parent) || declaration.parent.declarations.length !== 1) return;
+  let value = declaration.initializer;
+  if (value && ts.isCallExpression(value) && ts.isPropertyAccessExpression(value.expression)
+    && value.expression.name.text === "sqrt" && ts.isIdentifier(value.expression.expression)
+    && value.expression.expression.text === "Math" && !checker.getSymbolAtLocation(value.expression.expression)
+    && value.arguments.length === 1) value = value.arguments[0];
+  if (!value || !ts.isBinaryExpression(value) || value.operatorToken.kind !== ts.SyntaxKind.AsteriskToken) return;
+  for (let factor of [value.left, value.right]) {
+    while (ts.isParenthesizedExpression(factor) || (ts.isPrefixUnaryExpression(factor)
+      && (factor.operator === ts.SyntaxKind.MinusToken || factor.operator === ts.SyntaxKind.PlusToken))) {
+      factor = ts.isParenthesizedExpression(factor) ? factor.expression : factor.operand;
+    }
+    // Scaling a nonzero number by a magnitude >= 1 cannot round it to zero.
+    if (ts.isBigIntLiteral(factor) || (ts.isNumericLiteral(factor) && !(Number(factor.text) > 0 && Number(factor.text) < 1))) return;
+  }
+  const scope = owner(node, true);
+  if (scope === undefined) return;
+  const statements = node.parent.statements, index = statements.indexOf(node);
+  if (index < 1 || statements[index - 1] !== declaration.parent.parent) return;
+  const next = statements[index + 1];
+  if (!next) return;
+  const quotient = ts.isVariableStatement(next) && next.declarationList.declarations.length === 1
+    ? next.declarationList.declarations[0].initializer : ts.isReturnStatement(next) ? next.expression : undefined;
+  if (!quotient || !ts.isBinaryExpression(quotient) || quotient.operatorToken.kind !== ts.SyntaxKind.SlashToken
+    || !ts.isIdentifier(quotient.right) || checker.getSymbolAtLocation(quotient.right) !== symbol) return;
+  const line = (n: ts.Node) => source.getLineAndCharacterOfPosition(n.getStart(source)).line + 1;
+  return { key: JSON.stringify([scope, name.text]), line: line(node), product: line(value), division: line(quotient), end: line(branch) };
+}
+
+function exits(snapshot: BriefSnapshot, changed: ReadonlySet<number>): { guards: Exit[]; throws: Exit[]; products: ProductExit[] } {
   const { source } = snapshot;
-  const guards: Exit[] = [], throws: Exit[] = [];
+  const guards: Exit[] = [], throws: Exit[] = [], products: ProductExit[] = [];
   const printer = ts.createPrinter({ removeComments: true });
   const text = (node: ts.Node): string => printer.printNode(ts.EmitHint.Unspecified, node, source).trim();
   const visit = (node: ts.Node): void => {
+    if (ts.isIfStatement(node)) {
+      const product = productExit(node, snapshot);
+      if (product) products.push(product);
+    }
     const scope = ts.isIfStatement(node) || ts.isThrowStatement(node) ? owner(node) : undefined;
     if (scope !== undefined && ts.isIfStatement(node)) {
       const last = ts.isBlock(node.thenStatement) ? node.thenStatement.statements.at(-1) : node.thenStatement;
@@ -109,7 +228,7 @@ function exits(snapshot: BriefSnapshot, changed: ReadonlySet<number>): { guards:
     ts.forEachChild(node, visit);
   };
   visit(source);
-  return { guards, throws };
+  return { guards, throws, products };
 }
 
 function sameGuardContext(before: LengthGuard, after: LengthGuard): boolean {
@@ -132,7 +251,7 @@ function inclusivityChanged(before: ts.SyntaxKind, after: ts.SyntaxKind): boolea
   return before !== after && [greater, less].some(pair => pair.includes(before) && pair.includes(after));
 }
 
-function unmatched(previous: Exit[], current: Exit[]): Exit[] {
+function unmatched<T extends { key: string }>(previous: T[], current: T[]): T[] {
   const counts = new Map<string, number>();
   for (const item of current) counts.set(item.key, (counts.get(item.key) ?? 0) + 1);
   return previous.filter(item => {
@@ -145,9 +264,14 @@ function unmatched(previous: Exit[], current: Exit[]): Exit[] {
 /** Bounded syntax evidence, not product requirements or control-flow proof. */
 export function controlFlowQuestions(file: string, hunks: Array<BriefHunk & { oldStart: number }>, head: string[]): ReviewQuestionDraft[] {
   if (!/\.[cm]?[jt]sx?$/.test(file)) return [];
-  const hasExits = hunks.some(hunk => hunk.lines.some(line => /^[+-]/.test(line) && /\b(?:if|throw)\b/.test(line)));
+  const hasExits = hunks.some(hunk => hunk.lines.some(line => /^[+-]/.test(line) && /\b(?:if|throw)\b/.test(line)))
+    || (hunks.some(hunk => hunk.lines.some(line => line.startsWith("+") && /\breturn\b/.test(line)))
+      && head.some(line => /\bif\b.*===\s*0\b|\bif\b.*\b0\s*===/.test(line)));
   const hasDeferredWrite = hunks.some(hunk => hunk.lines.some(line => line.startsWith("+") && /\.\s*[\w$]+\s*=\s*true\b/.test(line)));
-  if (!hasExits && !hasDeferredWrite) return [];
+  // The predicate, its argument and the operators can span several lines.
+  const hasFallback = hunks.some(hunk => hunk.lines.some(line => line.startsWith("+") && /\.\s*[\w$]+/.test(line)))
+    && head.some(line => line.includes("&&")) && head.some(line => line.includes("||"));
+  if (!hasExits && !hasDeferredWrite && !hasFallback) return [];
   const removed = new Set<number>(), added = new Set<number>();
   for (const hunk of hunks) {
     let oldLine = hunk.oldStart, newLine = hunk.newStart;
@@ -176,9 +300,14 @@ export function controlFlowQuestions(file: string, hunks: Array<BriefHunk & { ol
       });
     }
   }
-  if (!hasExits) return questions;
+  if (!hasExits && !hasFallback) return questions;
   const before = bindBriefSource(file, base.map(row => row.text));
   if (!before) return questions;
+  if (hasFallback) {
+    const read = fallbackRead(file, before, after, added);
+    if (read) questions.push(read);
+  }
+  if (!hasExits) return questions;
   const oldExits = exits(before, removed), newExits = exits(after, added);
   const replacements = new Map(unmatched(newExits.guards, oldExits.guards).filter(item => item.guard && added.has(item.line))
     .map(item => [item.guard!.boundary.symbol, item.guard!] as const));
@@ -201,6 +330,14 @@ export function controlFlowQuestions(file: string, hunks: Array<BriefHunk & { ol
     questions.push({ key: ["new-throw", file, item.key], observation: `Added throw at ${file}:${item.line} (head): ${excerpt(item.text)}`,
       question: "Which caller-visible outcome is intended for this new error path?",
       next: "Read the callers and their error handling, then record the reviewed outcome and policy source. Existing assertions are unexecuted evidence.",
+    });
+  }
+  for (const guard of unmatched(newExits.products, oldExits.products)) {
+    if (!added.has(guard.line) && !added.has(guard.end)) continue;
+    questions.push({ key: ["product-zero-exit", file, guard.key, String(guard.line)],
+      observation: `A return guarded by equality to zero at ${file}:${guard.line} follows a product on line ${guard.product} and skips division on line ${guard.division}.`,
+      question: "Could floating-point underflow reach this branch with nonzero factors?",
+      next: "Compare base and head on tiny nonzero inputs, separately from exact zero and ordinary inputs.",
     });
   }
   return questions.slice(0, 2);

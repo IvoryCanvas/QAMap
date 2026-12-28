@@ -6,6 +6,7 @@ import test from "node:test";
 import { materializeFixtureRepo } from "../scripts/lib/fixture-repo.mjs";
 import { generateQaDraft } from "../dist/qa.js";
 import { buildQaBrief } from "../dist/qa-brief.js";
+import { controlFlowQuestions } from "../dist/qa-review-questions.js";
 
 async function repository(t, base, head) {
   const staging = await fs.mkdtemp(path.join(os.tmpdir(), "qamap-brief-questions-"));
@@ -336,4 +337,89 @@ test("deferred state questions retain writes explicitly allowed while pending", 
     [deferredSwapPath]: deferredSwapSource(options),
   }, { [deferredSwapPath]: deferredSwapSource({ ...options, pending: true }) });
   assert.ok(deferredSwapObservation(output));
+});
+
+test("a changed zero return on a product links the computation and the skipped quotient", async t => {
+  const before = [
+    "export const scorer = {",
+    "  score: function (a, b, shared) {",
+    "    var scale = Math.sqrt(a * b);",
+    "    if (scale === 0) console.warn('empty');",
+    "    var scaled = shared / scale;",
+    "    return Math.min(1, scaled);",
+    "  }",
+    "};", "",
+  ].join("\n");
+  const { output } = await repository(t, { "src/score.js": before },
+    { "src/score.js": before.replace("console.warn('empty')", "return -1") });
+  const section = questions(output);
+  assert.match(section, /src\/score\.js:4.*product.*line 3.*division.*line 5/);
+  assert.match(section, /underflow.*nonzero/i);
+  assert.doesNotMatch(section, /confirmed regression|must return/i);
+});
+
+
+function compareChecks(previous, current) {
+  const head = current.split("\n");
+  return controlFlowQuestions("src/check.ts", [{
+    oldStart: 1, newStart: 1, newCount: head.length,
+    lines: [...previous.split("\n").map(row => "-" + row), ...head.map(row => "+" + row)],
+  }], head);
+}
+
+test("underflow questions require a new guard and the same product binding on both sides", () => {
+  const body = (expr, guard, quotient = "a / weight", args = "a, b") =>
+    `function ratio(${args}) {\n  const weight = ${expr};\n  ${guard}\n  return ${quotient};\n}`;
+  const guard = "if (0 === weight) { return null; }";
+  const before = body("a * b", "");
+  const after = body("a * b", guard);
+  const count = (text, old = before) => compareChecks(old, text).filter(q => q.key[0] === "product-zero-exit").length;
+  assert.equal(count(after), 1);
+  assert.equal(count(after, after.replace("0 === weight", "weight === 0")), 0);
+  assert.equal(count(body("a * b", guard, "a / b")), 0);
+  assert.equal(count(body("a * b", guard.replace("weight", "a"))), 0);
+  assert.equal(count(body("a * b", "consume(weight);\n  " + guard)), 0);
+  assert.equal(count(body("Math.sqrt(a * b)", guard, "a / weight", "a, b, Math")), 0);
+  assert.equal(count(body("a * 0", guard)), 0);
+  assert.equal(count(body("1n * b", guard)), 0);
+  assert.equal(count(body("a * 100", guard)), 0);
+  assert.equal(count(body("-1 * b", guard)), 0);
+  assert.equal(count(body("0.1 * b", guard)), 1);
+  assert.equal(count(body("a * b", "// " + guard)), 0);
+});
+
+
+test("new short-circuit property reads distinguish the fallback path and existing reads", () => {
+  const fn = expr => `export const accepts = item => {\n  return item && (trusted(item) || (${expr}));\n};`;
+  const before = fn("legacy(item)");
+  const after = fn("callable(item.encode) && legacy(item)");
+  const checks = (head, base = before) => compareChecks(base, head).filter(q => q.key[0] === "fallback-read");
+  const [question] = checks(after);
+  assert.match(question.observation, /item\.encode.*src\/check\.ts:2/);
+  assert.match(question.question, /getter.*throw/);
+  const wrapped = fn("callable(\n    item.encode\n  ) && legacy(item)");
+  assert.match(checks(wrapped)[0]?.observation ?? "", /item\.encode.*src\/check\.ts:3/);
+  assert.equal(checks(wrapped, fn("legacy(item.encode)")).length, 0);
+  assert.equal(checks(after, fn("legacy(item.encode)")).length, 0);
+  assert.equal(checks(after, fn("legacy(item['encode'])")).length, 0);
+  assert.equal(checks(after, "").length, 0);
+  const withStatement = code => before.replace("return item", code + "; return item");
+  assert.equal(checks(after, withStatement("item.encode = value")).length, 1);
+  assert.equal(checks(after, withStatement("delete item.encode")).length, 1);
+  assert.equal(checks(after, withStatement("item.encode += value")).length, 0);
+  assert.equal(checks(fn("callable(config.encode) && legacy(item)")).length, 0);
+  assert.equal(checks(fn("callable(item.encode) || legacy(item)")).length, 0);
+  assert.equal(checks(after.replace("trusted(item) || ", "")).length, 0);
+  assert.equal(checks(fn("rows.some(item => callable(item.encode) && legacy(item))")).length, 0);
+  assert.equal(checks(after.replace("item =>", "other =>")).length, 0);
+  assert.equal(checks(fn("'callable(item.encode) &&'")).length, 0);
+});
+
+test("only the return line needs to change in an existing product guard", () => {
+  const head = ["function ratio(a, b) {", "  const weight = a * b;", "  if (weight === 0) {",
+    "    return null;", "  }", "  return a / weight;", "}"];
+  const result = controlFlowQuestions("src/check.js", [{
+    oldStart: 4, newStart: 4, newCount: 1, lines: ["-    warn();", "+" + head[3]],
+  }], head);
+  assert.ok(result.some(q => q.key[0] === "product-zero-exit"));
 });
