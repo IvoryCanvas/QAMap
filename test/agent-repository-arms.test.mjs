@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { compareRepositoryArms, createRepositoryEnvironment, prebuildRepositoryIndex, repositoryPairing } from "../scripts/agent-bench/repository-arms.mjs";
+import { compareRepositoryArms, createRepositoryEnvironment, prebuildRepositoryIndex, REPOSITORY_ARMS, repositoryPairing } from "../scripts/agent-bench/repository-arms.mjs";
 import { createIORecorder } from "../scripts/agent-bench/io.mjs";
 import { createScriptedProvider } from "../scripts/agent-bench/scripted.mjs";
 import { formatTextReport } from "../scripts/agent-bench/report.mjs";
@@ -119,6 +119,31 @@ test("warm setup rejects an already populated cache rather than claiming a cold 
     const env = await createRepositoryEnvironment(temporary);
     await prebuildRepositoryIndex({ repositoryRoot, cliPath, env });
     await assert.rejects(prebuildRepositoryIndex({ repositoryRoot, cliPath, env }), /empty isolated cache/);
+    await assert.rejects(prebuildRepositoryIndex({ repositoryRoot, cliPath, env, dryRun: true }), /empty isolated cache/);
+  } finally { await fs.rm(temporary, { recursive: true, force: true }); }
+});
+
+test("only offline warm setup retries an unavailable, unsaved inventory once", async () => {
+  const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "qamap-agent-inventory-test-"));
+  try {
+    const env = await createRepositoryEnvironment(temporary);
+    const prepare = (dryRun) => prebuildRepositoryIndex({ repositoryRoot: temporary,
+      cliPath: path.join(temporary, "cli.js"), env, dryRun });
+    // The snapshot child sees a deterministic discovery failure without slowing the suite.
+    await fs.writeFile(path.join(temporary, "repository-index.js"), `
+      let calls = 0;
+      exports.buildRepositoryEvidenceIndex = async () => {
+        if (++calls <= Number(process.env.FAILURES)) return {
+          coverage: { discovery: "unavailable", indexedFiles: 0 }, reuse: { status: "unavailable", storage: "skipped" }
+        };
+        return { coverage: { discovery: "git", indexedFiles: 1 }, reuse: { status: "cold", storage: "saved", reusedFiles: 0 } };
+      };
+    `);
+    env.FAILURES = "1";
+    await assert.rejects(prepare(false), /empty isolated cache/);
+    assert.equal((await prepare(true)).status, "prebuilt");
+    env.FAILURES = "2";
+    await assert.rejects(prepare(true), /empty isolated cache/);
   } finally { await fs.rm(temporary, { recursive: true, force: true }); }
 });
 
@@ -198,6 +223,24 @@ test("repository comparison requires exact task, model, prompts, fixture and pas
   assert.equal(compareRepositoryArms({ generic, ...arms }, "measured").every((pair) => pair.eligible), true);
 });
 
+// The test runner truncates child stdout before later tasks. Report only
+// bounded phase labels, never the raw error, command output or local paths.
+function failDryRun({ stdout }) {
+  let report;
+  try { report = JSON.parse(stdout); } catch { assert.fail("Offline benchmark returned no valid report."); }
+  const failures = [];
+  for (const [index, task] of report.tasks.entries()) {
+    for (const arm of ["generic", ...REPOSITORY_ARMS]) {
+      const run = task.arms[arm]?.runs[0];
+      if (!run?.error) continue;
+      const phase = run.cleanupError ? "cleanup" : run.error.startsWith("Warm baseline index") ? "warm baseline"
+        : !run.repositoryCache ? "fixture setup" : !run.pairing ? "Git pairing" : "agent or judge";
+      failures.push(`task ${index + 1} ${arm} (${phase})`);
+    }
+  }
+  assert.fail(`Offline benchmark failed. ${failures.slice(0, 6).join(", ")}`);
+}
+
 test("optional config is offline harness-only and missing-provider runs stay skipped", async () => {
   const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "qamap-agent-config-test-"));
   try {
@@ -208,7 +251,7 @@ test("optional config is offline harness-only and missing-provider runs stay ski
     assert.equal(skipped.summary.qualityPassed, null);
     const report = JSON.parse((await execFileAsync(process.execPath, [...flags, "--dry-run"], {
       cwd: root, env, maxBuffer: 10 * 1024 * 1024,
-    })).stdout);
+    }).catch(failDryRun)).stdout);
     assert.equal(report.status, "dry-run");
     assert.equal(report.tasks.length, 6);
     assert.equal(report.summary.harnessPassed, true);

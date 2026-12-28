@@ -35,7 +35,7 @@ export async function prebuildRepositoryIndex({ repositoryRoot, cliPath, env, dr
   const startedAt = Date.now();
   const { stdout } = await execFileAsync(process.execPath, [
     fileURLToPath(new URL("./repository-snapshot.mjs", import.meta.url)),
-    path.join(path.dirname(cliPath), "repository-index.js"), repositoryRoot,
+    path.join(path.dirname(cliPath), "repository-index.js"), repositoryRoot, ...(dryRun ? ["--dry-run"] : []),
   ], { cwd: repositoryRoot, env, timeout: 60_000, maxBuffer: 1024 * 1024 });
   const snapshot = JSON.parse(stdout);
   if (snapshot.reuse?.status !== "cold" || snapshot.reuse?.storage !== "saved"
@@ -48,7 +48,8 @@ export async function prebuildRepositoryIndex({ repositoryRoot, cliPath, env, dr
 
 export async function repositoryPairing({ task, repositoryRoot, env, provider, model, system, tools, maxOutputTokens }) {
   const { stdout } = await execFileAsync("git", ["rev-parse", "main^{tree}", "HEAD^{tree}"], {
-    cwd: repositoryRoot, env, timeout: 10_000,
+    // Offline CI can stall Git startup. Give this read the same bounded budget as prebuild.
+    cwd: repositoryRoot, env, timeout: provider === "scripted" ? 60_000 : 10_000,
   });
   const fixtureTrees = stdout.trim().split(/\r?\n/);
   if (fixtureTrees.length !== 2 || fixtureTrees[0] === fixtureTrees[1]) {

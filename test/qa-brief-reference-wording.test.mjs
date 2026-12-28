@@ -119,3 +119,35 @@ test("a confirmed caller's test contributes to the reference count without imply
   assert.doesNotMatch(block, /normalize: no collected test references/);
   assert.doesNotMatch(output, /No collected test references: normalize/);
 });
+
+test("a caller imported under a local alias keeps the test title and assertion", async () => {
+  const output = await brief({
+    "src/view.mjs": source("import { normalize } from './normalizer.mjs';", "export function display(value) {", "  return normalize(value);", "}"),
+    "test/view.test.mjs": source("import assert from 'node:assert/strict';", "import test from 'node:test';",
+      "import { display as render } from '../src/view.mjs';", "test('renders normalized labels', () => {",
+      "  assert.equal(render(' X '), 'x');", "});"),
+  });
+  referenceCount(output, 1);
+  const block = normalizerBlock(output);
+  assert.match(block, /src\/view\.mjs:3 in display/);
+  assert.match(block, /test\/view\.test\.mjs:4 "renders normalized labels"/);
+  assert.match(block, /5\| assert\.equal\(render\(' X '\), 'x'\);/);
+  assert.doesNotMatch(output, /No (?:collected test references:|test references collected for) normalize/);
+});
+
+test("caller aliases exclude other modules, shadowed parameters, non-calls and type-only imports", async () => {
+  const output = await brief({
+    "src/view.mjs": source("import { normalize } from './normalizer.mjs';", "export function display(value) {", "  return normalize(value);", "}"),
+    "src/other.mjs": source("export function display(value) { return value; }"),
+    "test/other.test.mjs": source("import test from 'node:test';", "import { display as render } from '../src/other.mjs';",
+      "test('different display', () => { render(' X '); });"),
+    "test/view.test.mjs": source("import test from 'node:test';", "import { display as render } from '../src/view.mjs';",
+      "test('local callback', () => { [value => value].forEach(render => render(' X ')); });",
+      "test('stores a value', () => { const saved = render; });"),
+    "test/view.test.ts": source("import test from 'node:test';", "import type { display as render } from '../src/view.mjs';",
+      "test('type-only import', () => { render(' X '); });"),
+  });
+  referenceCount(output, 0);
+  assert.match(output, /No collected test references: normalize/);
+  assert.doesNotMatch(normalizerBlock(output), /test\/(?:other|view)\.test\./);
+});
