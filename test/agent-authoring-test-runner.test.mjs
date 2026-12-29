@@ -52,17 +52,19 @@ test("the isolated Node test stream preserves rich assertions and ignores printe
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "qamap-driver-")));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const driver = path.join(directory, "run.mjs");
-  const file = path.join(directory, "sample.test.mjs");
+  const file = path.join(directory, "nested", "sample.test.mjs");
+  await fs.mkdir(path.dirname(file));
   await fs.writeFile(driver, authoringTestDriver);
   await fs.writeFile(file, `import assert from 'node:assert/strict';
 import test from 'node:test';
 test('identity', () => {
   const state = { nested: { callback() {} } };
   state.self = state;
-  assert.equal(state, new Map([[1, () => {}]]), 'different owner');
+  assert.equal(state, new Map([[1, () => {}]]), 'different owner\\n    at ' + import.meta.url + ':999:123');
 });
 test('large or unsafe operands', () => {
-  const record = { get field() { console.error('getter invoked'); return 1; } };
+  const record = { get field() { console.error('getter invoked'); return 1; },
+    [Symbol.for('nodejs.util.inspect.custom')]() { console.error('custom inspect invoked'); } };
   throw new assert.AssertionError({ message: 'limits', actual: new Array(200_000), expected: record });
 });
 test('ordinary values', () => assert.deepEqual({ slots: [-1] }, { slots: [0] }));
@@ -86,27 +88,54 @@ test('inherited code', () => {
   Object.assign(Missing.prototype, { name: 'Error', code: 'ERR_MODULE_NOT_FOUND' });
   throw new Missing('wrong');
 });
+test('undefined operand', () => assert.equal(undefined, 0));
+test('foreign assertion', async () => {
+  await import("data:text/javascript,import assert from 'node:assert/strict';assert.equal(1,2)");
+});
+test('map acceptance', () => assert.equal(new Map([['key', 'value']]), null));
+for (const [message, actual, expected] of [
+  ['unsafe maps', new Map([[1, {}]]), new Map([[2, [3]]])],
+  ['nonfinite', NaN, Infinity],
+  ['signed numbers', -Infinity, -0],
+  ['nested undefined', { value: undefined }, [undefined]],
+  ['sparse arrays', [, 1], Object.assign([, 1], { extra: 2 })],
+  ['extra fields', Object.assign([1], { extra: 2 }), { [Symbol('key')]: 1 }],
+  ['nested losses', { values: [1, -0] }, Object.defineProperty({}, 'hidden', { value: 1 })],
+]) test(message, () => { throw new assert.AssertionError({ message, actual, expected }); });
 `);
   const result = spawnSync(process.execPath, [driver, file, "5000"], { env: {}, encoding: "utf8", timeout: 10000 });
   assert.equal(result.status, 1, result.stderr);
   const records = result.stdout.trim().split("\n").map(line => JSON.parse(line));
-  assert.equal(records.length, 9, result.stderr + result.stdout);
-  const [rich, limited, ordinary, unrelated, fake, accessors, ambiguous, inherited, summary] = records;
-  for (const record of [rich, limited]) {
+  assert.equal(records.length, 19, result.stderr + result.stdout);
+  const summary = records.pop();
+  const [rich, limited, ordinary, unrelated, fake, accessors, ambiguous, inherited, missing, foreign, map, ...lossy] = records;
+  assert.equal(map.error.actualInspect, 'Map(1) { "key" => "value" }');
+  assert.equal(Object.hasOwn(map.error, "actual"), false);
+  assert.equal(map.error.expected, null);
+  for (const record of [rich, limited, ...lossy]) {
     assert.equal(record.failureType, "testCodeFailure");
     assert.equal(record.error.name, "AssertionError");
     assert.equal(record.error.code, "ERR_ASSERTION");
     assert.equal(Object.hasOwn(record.error, "actual"), false);
     assert.equal(Object.hasOwn(record.error, "expected"), false);
+    assert.equal(Object.hasOwn(record.error, "actualInspect"), false);
+    assert.equal(Object.hasOwn(record.error, "expectedInspect"), false);
   }
   assert.match(rich.error.message, /different owner/);
-  assert.doesNotMatch(result.stderr, /getter invoked/);
+  assert.deepEqual([rich.line, rich.error.assertionLine, rich.error.assertionColumn, rich.error.operator],
+    [3, 6, 10, "strictEqual"]);
+  assert.doesNotMatch(result.stderr, /getter invoked|custom inspect invoked/);
+  assert.equal(ordinary.error.operator, "deepStrictEqual");
   assert.deepEqual(ordinary.error.actual, { slots: [-1] });
   assert.deepEqual(ordinary.error.expected, { slots: [0] });
   assert.deepEqual(unrelated.error, { name: "TypeError", message: "AssertionError [ERR_ASSERTION]" });
   assert.match(result.stderr, /ERR_ASSERTION/);
   for (const record of [fake, accessors, ambiguous, inherited]) assert.equal(record.error, undefined);
-  assert.equal(summary.counts.failed, 8);
+  assert.equal(missing.error.actualInspect, "undefined");
+  assert.equal(foreign.error.operator, "strictEqual");
+  assert.equal(foreign.error.assertionLine, undefined);
+  assert.equal(foreign.error.assertionColumn, undefined);
+  assert.equal(summary.counts.failed, 18);
 });
 
 test("the same authored test passes, detects the pinned assertion, and passes again", async (t) => {
@@ -118,7 +147,10 @@ test("the same authored test passes, detects the pinned assertion, and passes ag
   assert.equal(receipt.passed, true);
   assert.equal(receipt.artifactSha256, createHash("sha256").update(source).digest("hex"));
   assert.deepEqual(receipt.stages.map(stage => [stage.phase, stage.exitCode]), [["fixed", 0], ["regressed", 1], ["restored-fixed", 0]]);
-  assert.equal(receipt.stages[1].tests[0].error.code, "ERR_ASSERTION");
+  const { error } = receipt.stages[1].tests[0];
+  assert.equal(error.code, "ERR_ASSERTION");
+  assert.deepEqual([error.assertionLine, error.assertionColumn, error.operator],
+    [4, source.split("\n")[3].indexOf("equal") + 1, "strictEqual"]);
   await assert.rejects(fs.stat(path.join(input.repo, input.testPath)), { code: "ENOENT" });
 });
 
@@ -135,6 +167,9 @@ test("setup failure, an unrelated runtime error, and passing the regression do n
     assert.equal(receipt.status, status, JSON.stringify(receipt));
     assert.equal(receipt.passed, false);
   }
+  const nonfinite = await gradeAuthoredTest({ ...input, expectedFailure: { code: "ERR_ASSERTION", actual: null },
+    source: source.replace("remaining(2, 3)", "Math.sqrt(remaining(2, 3))") });
+  assert.equal(nonfinite.status, "regression-not-detected", JSON.stringify(nonfinite));
 });
 
 test("the sandbox withholds checkout metadata and host environment and rejects writes", async (t) => {
