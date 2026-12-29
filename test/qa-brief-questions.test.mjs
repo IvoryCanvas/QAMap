@@ -59,8 +59,30 @@ test("unrelated Python code gets its own evidence question and same-named files 
   const ids = [...section.matchAll(/\[Q-[a-f0-9]{12}\]/g)].map(match => match[0]);
   assert.equal(ids.length, 2);
   assert.equal(new Set(ids).size, 2);
+  assert.equal(section.match(/Question: Which expected behavior/g)?.length, 1);
+  assert.equal(section.match(/Next: Locate indirect tests/g)?.length, 1);
   assert.deepEqual([...questions(await buildQaBrief(result, { maxBytes: 4_000 })).matchAll(/\[Q-[a-f0-9]{12}\]/g)].map(match => match[0]), ids);
   assert.deepEqual(questions(await buildQaBrief(result)), section);
+});
+
+test("one repeated action keeps priority, uncertainty and coordinates without tripling the title", async t => {
+  const { result } = await repository(t, { "src/amount.mjs": "export const adjust = n => n;\n" },
+    { "src/amount.mjs": "export const adjust = n => n + 1;\n" });
+  const title = "Adjust the returned amount";
+  const intent = { title, confidence: "low", files: ["src/amount.mjs"], lifecycle: [{ kind: "action", label: title }],
+    scenarios: [{ title, priority: "critical", assertions: ["Check the increment"], edgeCases: ["zero input"] }] };
+  result.changeAnalysis.intents = [intent];
+  const output = await buildQaBrief(result, { maxBytes: 4_000 });
+  assert.equal(output.split(title).length - 1, 1);
+  assert.match(output, /\[check\] Adjust the returned amount \(low confidence; src\/amount.mjs\)/);
+  assert.match(output, /Check the increment\n +edge case: zero input/);
+  assert.match(output, /-1\|export const adjust = n => n;\n\+1\|export const adjust = n => n \+ 1;/);
+  assert.match(output, /indirect tests may exist/);
+  assert.doesNotMatch(output, /\[critical\]/);
+  intent.lifecycle[0].kind = "trigger";
+  assert.match(await buildQaBrief(result), /flow: trigger: Adjust the returned amount/);
+  intent.lifecycle[0] = { kind: "action", label: "Round the input" };
+  assert.match(await buildQaBrief(result), /flow: action: Round the input/);
 });
 
 test("a mismatched working-tree index cannot lend its line numbers to a committed-head question", async t => {
