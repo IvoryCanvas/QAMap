@@ -22,6 +22,62 @@ const safePath = (file) => typeof file === "string" && relativePath.test(file)
 
 // The trusted parent consumes Node test events. Authored code runs in Node's
 // separate test child, inside the same OS sandbox and without child permissions.
+// A function anywhere in an assertion operand can make Node serialize the
+// entire cause as inspection text. Preserve the native assertion fields before
+// IPC, without inspecting getters or turning diagnostic strings into evidence.
+const assertionPreload = `import { AssertionError } from 'node:assert';
+import { afterEach } from 'node:test';
+import { types } from 'node:util';
+const { getOwnPropertyDescriptor, getPrototypeOf, hasOwn, keys } = Object;
+const { isNativeError, isProxy } = types;
+const own = (object, key) => getOwnPropertyDescriptor(object, key)?.value;
+function operand(value) {
+  let remaining = 2048;
+  const seen = new WeakSet();
+  function copy(item, depth) {
+    if (--remaining < 0 || depth > 64) throw new RangeError();
+    if (typeof item === 'string' && (remaining -= item.length) < 0) throw new RangeError();
+    if (item === null || ['string', 'number', 'boolean', 'undefined'].includes(typeof item)) return item;
+    if (typeof item !== 'object' || isProxy(item) || seen.has(item)) throw new TypeError();
+    const array = Array.isArray(item);
+    if (array ? item.length > remaining : ![null, Object.prototype].includes(getPrototypeOf(item))) throw new TypeError();
+    seen.add(item);
+    const result = array ? new Array(item.length) : Object.create(null);
+    for (const key of keys(item)) {
+      if (key.length > 2048 || (!array && (remaining -= key.length) < 0)) throw new RangeError();
+      const field = getOwnPropertyDescriptor(item, key);
+      if (!field || !hasOwn(field, 'value')) throw new TypeError();
+      Object.defineProperty(result, key, { value: copy(field.value, depth + 1), enumerable: true });
+    }
+    seen.delete(item);
+    return result;
+  }
+  try { return copy(value, 0); } catch {}
+}
+afterEach(({ error }) => {
+  if (error?.failureType !== 'testCodeFailure') return;
+  const cause = own(error, 'cause');
+  if (!isNativeError(cause)) { error.cause = undefined; return; }
+  const prototype = getPrototypeOf(cause);
+  // An ambiguous identity must never become a code-free reviewed exception.
+  const code = own(cause, 'code');
+  const name = hasOwn(cause, 'name') ? own(cause, 'name')
+    : prototype && !isProxy(prototype) && own(prototype, 'name');
+  if (typeof name !== 'string' || isProxy(prototype)
+      || ('code' in cause && typeof code !== 'string')) {
+    error.cause = undefined;
+    return;
+  }
+  if ((name === 'AssertionError' || code === 'ERR_ASSERTION') &&
+      (prototype !== AssertionError.prototype || name !== 'AssertionError' || code !== 'ERR_ASSERTION')) {
+    error.cause = undefined;
+    return;
+  }
+  const message = own(cause, 'message');
+  error.cause = { name, code, message: typeof message === 'string' ? message.slice(0, 2048) : undefined,
+    actual: operand(own(cause, 'actual')), expected: operand(own(cause, 'expected')) };
+});
+`;
 const driver = `import { run } from 'node:test';
 const [file, timeout] = process.argv.slice(2);
 const publish = (record) => process.stdout.write(JSON.stringify(record) + '\\n');
@@ -33,7 +89,8 @@ const boundedValue = (value) => {
 };
 let summary;
 const stream = run({ files: [file], isolation: 'process', concurrency: 1, timeout: Number(timeout),
-  execArgv: ['--permission', '--allow-fs-read=/fixture/*'] });
+  execArgv: ['--permission', '--allow-fs-read=/fixture/*',
+    '--import=data:text/javascript;base64,${Buffer.from(assertionPreload).toString("base64")}'] });
 for await (const { type, data } of stream) {
   if (type === 'test:summary' && !data.file) summary = data.counts;
   if (type === 'test:pass' || type === 'test:fail') {
@@ -79,6 +136,8 @@ function runBounded(args, timeoutMs) {
     });
   });
 }
+
+export { driver as authoringTestDriver };
 
 let sandboxSetup;
 function configureSandbox() {

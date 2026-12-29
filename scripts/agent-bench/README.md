@@ -266,6 +266,15 @@ must inspect the code and the actual failed assertions, then bind each
 requirement to a named test and line in the exact artifact. Keep the review
 outside the authoring workspace.
 
+On Node versions with test context errors, the test child preserves native
+assertion details before process serialization. Small plain values can be
+recorded. Complex, cyclic or oversized operands may be omitted. The evaluator
+still checks the source and failure, including when an operand is missing.
+A printed error or a failure with ambiguous identity cannot establish a fix.
+If an older runtime loses the cause, the run remains ineligible. Reassessing
+a missing cause requires executing the unchanged test on all three snapshots
+again and keeping the original receipt for comparison.
+
 ```sh
 node scripts/agent-bench/authoring-comparison.mjs qa.test.mjs receipt.json review.json
 ```

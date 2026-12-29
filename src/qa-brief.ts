@@ -7,6 +7,7 @@ import ts from "typescript";
 import type { QaDraftResult } from "./qa.js";
 import type { RepositoryIndexBlock } from "./repository-index.js";
 import { bindBriefSource, comparedBaseLines } from "./qa-brief-syntax.js";
+import { sharedTestEntry } from "./qa-brief-entry.js";
 import { stateCacheSignals } from "./qa-brief-state.js";
 import { collectBriefBindings, type BriefBindings } from "./qa-brief-bindings.js";
 import { isJavaScriptTestFileName } from "./test-file-paths.js";
@@ -15,6 +16,7 @@ import { boundaryAssertions, forwardedBoundaryCall } from "./qa-review-assertion
 
 const execFileAsync = promisify(execFile);
 const maxReviewQuestions = 3;
+const referenceNotice = "References: matched by name in tracked files at the compared head (docs, lockfiles, vendored and build output excluded) and confirmed through import bindings where the language has them. Non-call source references do not establish invocation. Calls through strings, routing, dependency injection or reflection are not traced, so caller lists can be incomplete.";
 
 // One bounded text response for a calling agent: the change, the code that
 // exercises it, and QAMap's QA focus. Preserve evidence within the byte budget;
@@ -226,8 +228,24 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
     if (Buffer.byteLength(text) + Buffer.byteLength(check) > maxBytes) return text;
     return text.replace("\n", () => "\n" + check);
   };
+  // Add at most one shared import after choosing the diff and test evidence.
+  const withEntry = async (text: string, partial: boolean): Promise<string> => {
+    if (!baseSha || !headSha || !compareOutcomes) return text;
+    const candidates = files.filter(file => file.kind === "source" && file.status === "M" && (file.added || file.deleted));
+    const size = (sha: string) => async (file: string) => Number(await blobSize(`${sha}:${file}`));
+    const entry = await sharedTestEntry(candidates.map(file => file.path),
+      { read: createReader(top, baseSha), size: size(baseSha) }, { read: reader, size: size(headSha) }).catch(() => "");
+    if (!entry) return text;
+    if (partial && Buffer.byteLength(text + entry) > maxBytes && text.endsWith(referenceNotice + "\n")) {
+      const shorter = "References: matched by name in tracked files at the compared head, using bindings where available. Non-call references do not prove invocation. Indirect calls may be missed.\n";
+      const compact = text.slice(0, -referenceNotice.length - 1) + shorter;
+      if (Buffer.byteLength(compact + entry) <= maxBytes) text = compact;
+    }
+    return Buffer.byteLength(text + entry) <= maxBytes ? text.replace("\n", () => "\n" + entry) : text;
+  };
   const withCoverage = async (text: string, body: RenderedChanges): Promise<string> => {
     if (!headSha || !baseSha) return text;
+    text = await withEntry(text, isPartial(body));
     const range = `Git diff ${baseSha.slice(0, 12)}...${headSha.slice(0, 12)}.`;
     const coverage = body.allEdits ? `${range} All changed text lines shown in scope. Context, callers and tests may be incomplete.` : "";
     const spare = maxBytes - Buffer.byteLength(text);
@@ -279,13 +297,13 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
   }
   const compact = await compactEdits();
   if (compact) return compact;
-  if (partialFit) return partialFit;
+  if (partialFit) return withEntry(partialFit, true);
   // Keep the highest-priority files complete and name the rest with their change signals.
   const level = levels[levels.length - 1];
   const fixed = [...header, partialNotice, "", ...focus(level)];
   const reserve = Buffer.byteLength(`${fixed.join("\n")}\n${tail(files.map((file) => file.path)).join("\n")}\n`);
   const body = renderChanges(files, usages, level, Math.max(0, maxBytes - reserve), changed);
-  return truncateToBytes(assemble(body, level), maxBytes, range);
+  return withEntry(truncateToBytes(assemble(body, level), maxBytes, range), true);
 }
 
 async function git(cwd: string, args: string[], maxBuffer = 64 * 1024 * 1024): Promise<string> {
@@ -1267,7 +1285,10 @@ function createBlobReader(top: string, sizeOnly = false): (spec: string) => Prom
   };
   return (spec) => new Promise((resolve) => {
     if (!child) {
-      child = spawn("git", ["-c", "core.quotePath=false", "cat-file", sizeOnly ? "--batch-check" : "--batch"], { cwd: top, stdio: ["pipe", "pipe", "ignore"] });
+      child = spawn("git", ["-c", "core.quotePath=false", "cat-file", sizeOnly ? "--batch-check" : "--batch"], {
+        cwd: top, stdio: ["pipe", "pipe", "ignore"],
+        env: { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" },
+      });
       child.stdout!.on("data", (chunk: Buffer) => { buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk; drain(); });
       child.on("close", () => { child = undefined; for (const settle of pending.splice(0)) settle(undefined); });
       child.on("error", () => undefined);
@@ -3115,7 +3136,7 @@ function briefTail(result: QaDraftResult, files: DiffFile[], usages: Map<string,
           `- Show untracked files with: git diff --no-index -- /dev/null ${safeText(untrackedFile)}`,
           "- A no-index diff returns exit code 1 when it finds differences; it does not stage or execute the file.",
         ] : []), ""] : []),
-      "References: matched by name in tracked files at the compared head (docs, lockfiles, vendored and build output excluded) and confirmed through import bindings where the language has them. Non-call source references do not establish invocation. Calls through strings, routing, dependency injection or reflection are not traced, so caller lists can be incomplete.",
+      referenceNotice,
     ];
   };
 }
