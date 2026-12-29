@@ -212,6 +212,20 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
   ];
   // Optional coverage and module details must never displace a diff, assertion or caller.
   const blobSize = createBlobReader(top, true);
+  const compareOutcomes = Boolean(headSha && baseSha)
+    && files.some(file => file.kind === "source" && !file.binary && (file.added || file.deleted));
+  // Keep the recovery instruction and the comparison in the same space for large diffs.
+  const partialNotice = compareOutcomes
+    ? "Read diffs for files under Not fully shown. Report each input's base and head results."
+    : "Not everything fits: the files under Not fully shown need their diff read before concluding.";
+  const isPartial = (body: RenderedChanges) => body.omitted.length > 0 || body.partial.size > 0;
+  // Full briefs use only space left after the diff, tests, callers and module evidence.
+  const outcomeCoverage = (text: string, body: RenderedChanges): string => {
+    if (!compareOutcomes || isPartial(body)) return text;
+    const check = "For each changed behavior, report the triggering input, observable base result and head result. Describe new regressions separately.\n";
+    if (Buffer.byteLength(text) + Buffer.byteLength(check) > maxBytes) return text;
+    return text.replace("\n", () => "\n" + check);
+  };
   const withCoverage = async (text: string, body: RenderedChanges): Promise<string> => {
     if (!headSha || !baseSha) return text;
     const range = `Git diff ${baseSha.slice(0, 12)}...${headSha.slice(0, 12)}.`;
@@ -224,16 +238,16 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
     }
     const covered = note && Buffer.byteLength(note) + 1 <= spare ? text.replace("\n", () => "\n" + note + "\n") : text;
     const remaining = maxBytes - Buffer.byteLength(covered);
-    if (!body.allEdits || remaining < 64) return covered;
+    if (!body.allEdits || remaining < 64) return outcomeCoverage(covered, body);
     const sizeOf = async (file: string) => Number(await blobSize(`${headSha}:${file}`));
     const modules = await headModuleEvidence(files, usages, tracked, reader, graph, Math.min(remaining, 512), sizeOf);
     const shown = Buffer.byteLength(modules) <= Math.min(remaining, 512) ? modules : "";
     const room = Math.min(768, remaining - Buffer.byteLength(shown));
     const trail = await testImportTrail(files, changed, graph, sizeOf, room).catch(() => "");
-    return covered + shown + trail;
+    return outcomeCoverage(covered + shown + trail, body);
   };
   const assemble = (body: RenderedChanges, level: Level, questionLimit = 0, assertions = true): string => [...header,
-    ...(body.omitted.length || body.partial.size ? ["Not everything fits: the files under Not fully shown need their diff read before concluding.", ""] : []),
+    ...(isPartial(body) ? [partialNotice, ""] : []),
     ...body.lines, ...focus(level, body.shownTests), ...tail(body.omitted, body.partial, questionLimit, assertions)].join("\n") + "\n";
   const hasGuardAssertions = files.some(file => file.questions?.some(item => item.assertionNext));
   // Before a list-only level hides tests, try a lossless changed-row view.
@@ -268,7 +282,7 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
   if (partialFit) return partialFit;
   // Keep the highest-priority files complete and name the rest with their change signals.
   const level = levels[levels.length - 1];
-  const fixed = [...header, "Not everything fits: the files under Not fully shown need their diff read before concluding.", "", ...focus(level)];
+  const fixed = [...header, partialNotice, "", ...focus(level)];
   const reserve = Buffer.byteLength(`${fixed.join("\n")}\n${tail(files.map((file) => file.path)).join("\n")}\n`);
   const body = renderChanges(files, usages, level, Math.max(0, maxBytes - reserve), changed);
   return truncateToBytes(assemble(body, level), maxBytes, range);

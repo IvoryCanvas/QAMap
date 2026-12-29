@@ -214,9 +214,13 @@ test("question detail shrinks before existing test references do", async t => {
     "src/capacity.mjs": original, "test/capacity.test.mjs": tests,
   }, { "src/capacity.mjs": original.replaceAll("Math.max(0, value)", "value") });
   assert.match(questions(output), /No test references collected for allowance/);
-  // The optional coverage note yields first. Then squeeze the actual review content.
-  const withoutNote = output.replace(/^Git diff .*All changed text lines shown.*\n/m, "");
-  assert.notEqual(withoutNote, output);
+  // The outcome reminder yields before coverage, then question detail yields before test references.
+  const withoutOutcome = output.replace(/^For each changed behavior, .*\n/m, "");
+  assert.notEqual(withoutOutcome, output);
+  assert.equal(await buildQaBrief(result, { maxBytes: Buffer.byteLength(output) - 1 }), withoutOutcome);
+  assert.equal(await buildQaBrief(result, { maxBytes: Buffer.byteLength(withoutOutcome) }), withoutOutcome);
+  const withoutNote = withoutOutcome.replace(/^Git diff .*All changed text lines shown.*\n/m, "");
+  assert.notEqual(withoutNote, withoutOutcome);
   assert.equal(await buildQaBrief(result, { maxBytes: Buffer.byteLength(withoutNote) }), withoutNote);
   const maxBytes = Buffer.byteLength(withoutNote) - 200;
   assert.ok(maxBytes >= 4_000, "fixture must exercise the byte limit above its minimum");
@@ -355,6 +359,7 @@ test("a changed zero return on a product links the computation and the skipped q
   const section = questions(output);
   assert.match(section, /src\/score\.js:4.*product.*line 3.*division.*line 5/);
   assert.match(section, /underflow.*nonzero/i);
+  assert.match(section, /exact zero.*base.*head.*tiny nonzero/i);
   assert.doesNotMatch(section, /confirmed regression|must return/i);
 });
 

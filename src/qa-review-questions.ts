@@ -337,7 +337,7 @@ export function controlFlowQuestions(file: string, hunks: Array<BriefHunk & { ol
     questions.push({ key: ["product-zero-exit", file, guard.key, String(guard.line)],
       observation: `A return guarded by equality to zero at ${file}:${guard.line} follows a product on line ${guard.product} and skips division on line ${guard.division}.`,
       question: "Could floating-point underflow reach this branch with nonzero factors?",
-      next: "Compare base and head on tiny nonzero inputs, separately from exact zero and ordinary inputs.",
+      next: "For exact zero, trace the final result in base and head even if a diagnostic is logged. Separately compare tiny nonzero and ordinary inputs.",
     });
   }
   return questions.slice(0, 2);

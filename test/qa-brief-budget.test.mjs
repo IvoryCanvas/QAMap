@@ -454,3 +454,19 @@ test("a changed sibling test call can expose a bounded import trail back to the 
   const unchanged = await fixture({ ...base, "test/api.js": head["test/api.js"] }, { "src/key.js": head["src/key.js"] });
   assert.doesNotMatch(await unchanged(8000), /Static import trail/);
 });
+
+test("outcome coverage asks for each before/after result without asserting a bug or replacing evidence", async () => {
+  const base = { "src/rate.js": "export function fee(n) { return n + 1; }\nexport function net(n) { return n - 1; }\n" };
+  const edit = { "src/rate.js": base["src/rate.js"].replace("+ 1", "+ 2").replace("- 1", "- 2") };
+  const run = await fixture(base, edit);
+  const brief = await run(8000);
+  assert.match(brief, /For each changed behavior.*input.*base result.*head result.*new regressions separately/);
+  assert.equal(brief.match(/For each changed behavior/g)?.length, 1);
+  assert.match(brief, /-1\|export function fee/);
+  assert.match(brief, /\+2\|export function net/);
+  const docs = await fixture({ "docs/example.md": "Before\n" }, { "docs/example.md": "After\n" });
+  assert.doesNotMatch(await docs(8000), /For each changed behavior/);
+  const tight = await run(4000);
+  assert.ok(Buffer.byteLength(tight) <= 4000);
+  assert.match(tight, /\+2\|export function net/);
+});
