@@ -24,6 +24,10 @@ async function fixture(base, head, { untracked = false } = {}) {
   const git = (...args) => exec("git", args, { cwd: root, env });
   const write = async files => {
     for (const [name, contents] of Object.entries(files)) {
+      if (contents === null) {
+        await fs.unlink(path.join(root, name));
+        continue;
+      }
       await fs.mkdir(path.dirname(path.join(root, name)), { recursive: true });
       await fs.writeFile(path.join(root, name), contents);
     }
@@ -61,12 +65,111 @@ test("partial briefs group replicated edits only when both committed files match
   head["src/z[1].ts"] = code(5);
   const committed = await (await fixture(base, head))(6000);
   assert.match(committed, /Same group = identical base files and identical head files/);
-  assert.ok([...committed.matchAll(/^- src\/lib0\d\/fields.ts: group 1$/gm)].length >= 2);
+  assert.ok([...committed.matchAll(/^- src\/lib0\d\/fields.ts: group 1, same as path 1 below$/gm)].length >= 2);
+  const command = committed.split("\n").find(line => line.startsWith("- Show them with:"));
+  assert.match(command, /-U1 --no-ext-diff --no-textconv -- 'src\/lib00\/fields.ts'/);
+  assert.doesNotMatch(command, /src\/lib0[1-9]\/fields.ts/);
   assert.doesNotMatch(committed, /src\/lib1[01]\/fields.ts: group/);
   assert.match(committed, /Check path-specific imports and callers separately/);
   assert.match(committed, /Show them with: git diff .*':\(literal\)src\/z\[1\]\.ts'/);
   const dirty = await (await fixture(base, head, { untracked: true }))(6000);
   assert.doesNotMatch(dirty, /Same group|fields\.ts: group/);
+});
+
+test("a folded test beyond the range list still gets a recovery command", async () => {
+  const head = {};
+  for (let i = 0; i < 41; i++) {
+    head[`test/row${String(i).padStart(2, "0")}.test.js`] = `record(${i}, "something long enough to fold");\n`.repeat(120);
+  }
+  const brief = await (await fixture({ "src/index.js": "export {};\n" }, head))(16000);
+  assert.match(brief, /test\/row39\.test\.js: added only, head lines/);
+  assert.match(brief, /Show them with: git diff .* -- 'test\/row40\.test\.js'$/m);
+  assert.doesNotMatch(brief, /All changed text lines shown/);
+});
+
+test("a truncated grouped diff names paths without pointing at a missing command", async () => {
+  const base = {}, head = {};
+  for (let i = 0; i < 40; i++) {
+    const file = `src/module${String(i).padStart(2, "0")}/${"a".repeat(86)}.js`;
+    base[file] = `record(${i === 1 ? 0 : i}, false);\n`.repeat(80);
+    head[file] = `record(${i === 1 ? 0 : i}, true);\n`.repeat(80);
+  }
+  const brief = await (await fixture(base, head))(4000);
+  assert.match(brief, /brief truncated/);
+  assert.match(brief, /- src\/module00\/a+\.js: group 1/);
+  assert.match(brief, /- src\/module10\/a+\.js: diff and references not shown/);
+  assert.doesNotMatch(brief, /same as path \d+ below|All changed text lines shown/);
+});
+
+test("a long recovery command yields to the source changes and folded test assertion", async () => {
+  const base = {}, head = {};
+  for (let i = 0; i < 10; i++) {
+    const file = `src/${"a".repeat(40)}${i}.ts`;
+    const content = i === 0 ? "send(0" : i === 1 ? "record(1" : `record('${"x".repeat(5000)}', ${i}`;
+    base[file] = `${content}, false);\n`;
+    head[file] = `${content}, true);\n`;
+  }
+  head["test/result.test.ts"] = "consume();\n".repeat(300) + "expect(count).toBe(42);\n" + "consume();\n".repeat(499);
+  const brief = await (await fixture(base, head))(4000);
+  assert.match(brief, /\+301\|expect\(count\).toBe\(42\)/);
+  assert.match(brief, /send\(0, true\)/);
+  assert.match(brief, /record\(1, true\)/);
+  assert.match(brief, /Show them with: git diff .* -- <file>/);
+});
+
+test("the recovery diff includes both paths for a renamed test with hidden deletions", async () => {
+  const from = "test/old[1].test.ts", to = "test/next.test.ts";
+  const lines = Array.from({ length: 400 }, (_, n) => `  expect(result[${n}]).toEqual("original value ${n}");`);
+  const changed = lines.map((line, n) => n % 3 === 0 ? line.replace("original", "updated") : line);
+  const show = await fixture({ [from]: lines.join("\n") + "\n" }, { [from]: null, [to]: changed.join("\n") + "\n" });
+  const brief = await show(4000);
+  assert.match(brief, /Show them with: git diff .*--find-renames .*-- ':\(literal\)test\/old\[1\]\.test\.ts' 'test\/next\.test\.ts'/);
+  assert.doesNotMatch(brief, /added only, head lines/);
+});
+
+test("missing added test ranges exclude inline assertions and never hide removals", async () => {
+  const rows = Array.from({ length: 240 }, (_, i) => `  record(${i}, "long enough to exceed the budget");`);
+  rows[118] = "  expect(count).toBe(42);";
+  const head = { "test/result.test.ts": ["test('keeps the result', () => {", ...rows, "});", ""].join("\n") };
+  const brief = await (await fixture({ "src/value.ts": "export const count = 42;\n" }, head))(4000);
+  assert.match(brief, /\+120\|\s*expect\(count\)\.toBe\(42\)/);
+  const spans = /test\/result.test.ts: added only, head lines ([\d,-]+)/.exec(brief)?.[1];
+  assert.ok(spans);
+  const hidden = new Set();
+  for (const range of spans.split(",")) {
+    const [start, end = start] = range.split("-").map(Number);
+    for (let n = start; n <= end; n++) hidden.add(n);
+  }
+  for (let n = 1; n <= 242; n++) assert.equal(hidden.has(n), !brief.includes(`+${n}|`), `row ${n}`);
+  assert.doesNotMatch(brief, /Show them with:/);
+
+  const replaced = await (await fixture({
+    "src/a.ts": "export const a = 0;\n",
+    "test/result.test.ts": "const original = 0;\n".repeat(240),
+  }, { ...head, "src/a.ts": `export const a = "${"x".repeat(5000)}";\n` }))(4000);
+  assert.doesNotMatch(replaced, /added only, head lines/);
+  assert.match(replaced, /Show them with: git diff .*'src\/a.ts' 'test\/result.test.ts'/);
+});
+
+test("a compact source diff keeps both sides when test changes dominate the budget", async () => {
+  const base = {}, head = {};
+  for (const key of ["one", "two", "three"]) {
+    const file = `src/${key}.ts`;
+    base[file] = `export function ${key}(n) {\n` + Array.from({ length: 90 }, (_, i) =>
+      `  if (n === ${i}) return ${i};\n`).join("") + "  return null;\n}\n";
+    head[file] = base[file].replace("return null;", `return "${key}";`);
+    head[`test/${key}.test.ts`] = `test('${key}', () => {\n` + "  consume('a long example');\n".repeat(200)
+      + `  expect(${key}(-1)).toBe("${key}");\n});\n`;
+  }
+  const output = await (await fixture(base, head))(6000);
+  for (const key of ["one", "two", "three"]) {
+    assert.ok(output.includes(`### src/${key}.ts`));
+    assert.ok(output.includes(`+92|  return "${key}";`));
+    assert.ok(output.includes(`expect(${key}(-1)).toBe("${key}")`));
+  }
+  assert.equal(output.match(/-92\|  return null;/g)?.length, 3);
+  assert.match(output, /Not fully shown/);
+  assert.doesNotMatch(output, /All changed text lines shown/);
 });
 
 test("a widely referenced class keeps its small source and test diff inside the default budget", async () => {

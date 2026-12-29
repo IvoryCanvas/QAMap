@@ -43,6 +43,7 @@ interface DiffFile {
   binary: boolean;
   kind: FileKind;
   boundAssertions?: Map<number, string>;
+  testHead?: string[];
   hunks: { full: DiffHunk[]; wide: DiffHunk[]; normal: DiffHunk[]; minimal: DiffHunk[] };
   calls: CalleeInfo[];
   relatedTests: Array<{ literal: string; tests: TestUse[]; pythonComment?: true }>;
@@ -120,6 +121,21 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
   // Git resolves directory symlinks, so compare canonical paths on both sides.
   const root = await fs.realpath(result.root);
   const top = await fs.realpath((await git(root, ["rev-parse", "--show-toplevel"])).trim());
+  const blobs = createBlobReader(top);
+  const sizes = createBlobReader(top, true);
+  try {
+    return await renderBrief(result, maxBytes, root, top, blobs.read, sizes.read);
+  } finally {
+    // An embedded host may stay alive for many briefs. Close both pipes even
+    // when assembly fails and wait for Git to release the repository.
+    await Promise.all([blobs.close(), sizes.close()]);
+  }
+}
+
+type BlobRead = (spec: string) => Promise<string | undefined>;
+
+async function renderBrief(result: QaDraftResult, maxBytes: number, root: string, top: string,
+  readBlob: BlobRead, blobSize: BlobRead): Promise<string> {
   const workspace = await fs.realpath(result.analysisScope.workspaceRoot || root);
   const workspacePrefix = toPosix(path.relative(top, workspace));
   const [baseSha, headSha] = result.includeWorkingTree ? [undefined, undefined] : await Promise.all(
@@ -129,7 +145,7 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
     ? [(await git(top, ["merge-base", result.base, result.head])).trim()]
     : [`${result.base}...${result.head}`];
   const evidenceRange = baseSha && headSha ? [`${baseSha}...${headSha}`] : range;
-  const reader = createReader(top, headSha);
+  const reader = createReader(top, readBlob, headSha);
   // An explicit subdirectory narrows the reviewed diff; references still span the repository.
   const scope = toPosix(path.relative(top, root));
   const scoped = scope && !scope.startsWith("..") ? scope : "";
@@ -156,6 +172,7 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
   for (const file of files) {
     if (file.kind !== "test" || !file.added || !/\.[cm]?[jt]sx?$/.test(file.path)) continue;
     const lines = await reader(file.path);
+    if (headSha) file.testHead = lines;
     if (!lines?.some(line => assertionModuleHint.test(line))) continue;
     const assertions = (await graph.syntax(file.path))?.assertionLines;
     if (assertions?.size) file.boundAssertions = new Map([...assertions].map(line => [line, lines[line - 1]]));
@@ -215,12 +232,11 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
     ...renderChangedTestContracts(result, shownTests, focusBudget),
   ];
   // Optional coverage and module details must never displace a diff, assertion or caller.
-  const blobSize = createBlobReader(top, true);
   const compareOutcomes = Boolean(headSha && baseSha)
     && files.some(file => file.kind === "source" && !file.binary && (file.added || file.deleted));
   // Keep the recovery instruction and the comparison in the same space for large diffs.
   const partialNotice = compareOutcomes
-    ? "Read diffs for files under Not fully shown. Report each input's base and head results. Include exact values, order and caller effects."
+    ? "Recover only missing edits below. Report each input's base and head results through callers, including order, defaults and failures."
     : "Not everything fits: the files under Not fully shown need their diff read before concluding.";
   const isPartial = (body: RenderedChanges) => body.omitted.length > 0 || body.partial.size > 0;
   // Full briefs use only space left after the diff, tests, callers and module evidence.
@@ -238,7 +254,7 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
     // Compare the endpoints of the three-dot diff, even when the target has moved.
     const start = candidates.length ? await git(top, ["merge-base", baseSha, headSha]).then(s => s.trim(), () => "") : "";
     const entry = start ? await sharedTestEntry(candidates.map(file => file.path),
-      { read: createReader(top, start), size: size(start) }, { read: reader, size: size(headSha) }).catch(() => "") : "";
+      { read: createReader(top, readBlob, start), size: size(start) }, { read: reader, size: size(headSha) }).catch(() => "") : "";
     const insert = (body: string, extra: string): string => extra ? body.replace("\n", () => "\n" + extra) : body;
     if (!partial) return Buffer.byteLength(text + entry) <= maxBytes ? insert(text, entry) : text;
     // Recover space from the reference caveat only when doing so buys evidence.
@@ -289,9 +305,9 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
     const trail = await testImportTrail(files, changed, graph, sizeOf, room).catch(() => "");
     return outcomeCoverage(covered + shown + trail, body);
   };
-  const assemble = (body: RenderedChanges, level: Level, questionLimit = 0, assertions = true): string => [...header,
+  const assemble = (body: RenderedChanges, level: Level, questionLimit = 0, assertions = true, paths?: "labels"): string => [...header,
     ...(isPartial(body) ? [partialNotice, ""] : []),
-    ...body.lines, ...focus(level, body.shownTests), ...tail(body.omitted, body.partial, questionLimit, assertions)].join("\n") + "\n";
+    ...body.lines, ...focus(level, body.shownTests), ...tail(body.omitted, body.partial, questionLimit, assertions, paths)].join("\n") + "\n";
   const hasGuardAssertions = files.some(file => file.questions?.some(item => item.assertionNext));
   // Before a list-only level hides tests, try a lossless changed-row view.
   let partialFit: string | undefined;
@@ -328,7 +344,37 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
   const fixed = [...header, partialNotice, "", ...focus(level)];
   const reserve = Buffer.byteLength(`${fixed.join("\n")}\n${tail(files.map((file) => file.path)).join("\n")}\n`);
   const body = renderChanges(files, usages, level, Math.max(0, maxBytes - reserve), changed);
-  return withEntry(truncateToBytes(assemble(body, level), maxBytes, range), true);
+  // When test churn would hide source files, try the lossless changed-row
+  // representation for the sources alone. Keep test assertions and omissions.
+  if (headSha && body.omitted.length && files.some(f => f.kind === "test")) {
+    const sources = files.filter(f => f.kind === "source");
+    if (sources.some(f => body.omitted.includes(f.path))) {
+      const edits = renderCompactEdits(sources, maxBytes);
+      if (edits) {
+        const rest = files.filter(f => f.kind !== "source");
+        const extra = renderChanges(rest, usages, level, Number.POSITIVE_INFINITY, changed);
+        extra.lines.splice(0, 1, ...edits.lines);
+        const text = assemble(extra, level);
+        if (Buffer.byteLength(text) <= maxBytes) return withEntry(text, isPartial(extra));
+      }
+    }
+  }
+  // A list of empty file headers can crowd out the shared test entry.
+  // The recovery section already names all the paths in this case.
+  if (files.length <= 40 && body.omitted.length === files.length
+    && !files.some(file => file.signals && body.lines.includes(file.signals))) {
+    body.lines = ["== Changes ==", "See the omitted files and paths below.", ""];
+  }
+  // An exact command can cost more than the all-omitted estimate. Try
+  // standalone path labels before dropping evidence. They also survive
+  // line-based truncation when the command itself cannot fit.
+  const fitRecovery = (changes: RenderedChanges) => {
+    const full = assemble(changes, level);
+    return Buffer.byteLength(full) <= maxBytes ? full : assemble(changes, level, 0, false, "labels");
+  };
+  let text = fitRecovery(body);
+  if (Buffer.byteLength(text) > maxBytes) text = fitRecovery(renderChanges(files, usages, level, 0, changed));
+  return withEntry(truncateToBytes(text, maxBytes, range), true);
 }
 
 async function git(cwd: string, args: string[], maxBuffer = 64 * 1024 * 1024): Promise<string> {
@@ -1274,12 +1320,11 @@ function usefulSymbol(name: string): boolean {
 }
 
 type Reader = (file: string) => Promise<string[] | undefined>;
-function createReader(top: string, headSha?: string): Reader {
+function createReader(top: string, readBlob: BlobRead, headSha?: string): Reader {
   const cache = new Map<string, Promise<string[] | undefined>>();
-  const blobs = headSha ? createBlobReader(top) : undefined;
   return (file) => {
     if (!cache.has(file)) {
-      cache.set(file, (blobs ? blobs(`${headSha}:${file}`) : fs.readFile(path.join(top, file), "utf8"))
+      cache.set(file, (headSha ? readBlob(`${headSha}:${file}`) : fs.readFile(path.join(top, file), "utf8"))
         .then((text) => text === undefined ? undefined : text.split(/\r?\n/), () => undefined));
     }
     return cache.get(file)!;
@@ -1288,12 +1333,11 @@ function createReader(top: string, headSha?: string): Reader {
 
 // One `git cat-file --batch` process serves every read; a process per file costs
 // more than the read itself in large repositories.
-function createBlobReader(top: string, sizeOnly = false): (spec: string) => Promise<string | undefined> {
+function createBlobReader(top: string, sizeOnly = false) {
+  let closed = false;
   let child: ChildProcess | undefined;
   let buffer: Buffer = Buffer.alloc(0);
   const pending: Array<(text: string | undefined) => void> = [];
-  const idle = (): void => { child?.unref(); (child?.stdout as { unref?: () => void } | null)?.unref?.(); (child?.stdin as { unref?: () => void } | null)?.unref?.(); };
-  const busy = (): void => { child?.ref(); (child?.stdout as { ref?: () => void } | null)?.ref?.(); (child?.stdin as { ref?: () => void } | null)?.ref?.(); };
   const drain = (): void => {
     while (pending.length) {
       const newline = buffer.indexOf(10);
@@ -1311,9 +1355,9 @@ function createBlobReader(top: string, sizeOnly = false): (spec: string) => Prom
       buffer = buffer.subarray(newline + 2 + size);
       pending.shift()!(header[1] === "blob" ? body.toString("utf8") : undefined);
     }
-    if (!pending.length) idle();
   };
-  return (spec) => new Promise((resolve) => {
+  const read: BlobRead = (spec) => new Promise((resolve) => {
+    if (closed || /[\n\r]/.test(spec)) { resolve(undefined); return; }
     if (!child) {
       child = spawn("git", ["-c", "core.quotePath=false", "cat-file", sizeOnly ? "--batch-check" : "--batch"], {
         cwd: top, stdio: ["pipe", "pipe", "ignore"],
@@ -1324,11 +1368,16 @@ function createBlobReader(top: string, sizeOnly = false): (spec: string) => Prom
       child.on("error", () => undefined);
       child.stdin!.on("error", () => undefined);
     }
-    if (/[\n\r]/.test(spec)) { resolve(undefined); return; }
-    busy();
     pending.push(resolve);
     child.stdin!.write(`${spec}\n`);
   });
+  const close = () => new Promise<void>(resolve => {
+    closed = true;
+    if (!child) return resolve();
+    child.once("close", () => resolve());
+    child.stdin!.end();
+  });
+  return { read, close };
 }
 
 interface Hit { file: string; line: number; text: string }
@@ -2522,7 +2571,7 @@ function briefHeader(result: QaDraftResult, files: DiffFile[], usages: Map<strin
   ];
 }
 
-interface Hidden { removed: number; added: number }
+interface Hidden { removed: number; added: number; headRanges?: string }
 interface RenderedChanges { allEdits: boolean; completeSources?: string[]; lines: string[]; omitted: string[]; partial: Map<string, Hidden>; shownTests: Set<string> }
 
 // Compare emitted rows with Git numstat, independently of any repository text.
@@ -2725,11 +2774,39 @@ function renderHiddenTestAssertions(file: DiffFile, shownHead: Set<number>, hidd
       // Leave room for source evidence and avoid spending the excerpt on one long row.
       if (size > 160 || bytes + size > 320) continue;
       rows.push(output);
+      shownHead.add(number);
       bytes += size;
       if (rows.length === Math.min(hidden.added, 12)) return rows;
     }
   }
   return rows;
+}
+
+// Only suggest a head-only read when every hidden change is an addition.
+// Do not guess ranges from hunk lengths or include assertions already quoted.
+function missingTestRanges(file: DiffFile, shown: Set<number>, hidden: Hidden): string | undefined {
+  if (!file.testHead || hidden.removed || !hidden.added) return;
+  const ranges: [number, number][] = [];
+  let count = 0, added = 0, removed = 0;
+  for (const hunk of file.hunks.minimal) {
+    let line = hunk.newStart;
+    for (const row of hunk.lines) {
+      if (row.startsWith("-")) { removed++; continue; }
+      const n = line++;
+      if (!row.startsWith("+")) continue;
+      // A text conversion driver can shift coordinates in the rendered patch.
+      if (file.testHead[n - 1] !== row.slice(1).replace(/\r$/, "")) return;
+      added++;
+      if (shown.has(n)) continue;
+      const last = ranges.at(-1);
+      if (last && last[1] + 1 === n) last[1] = n;
+      else if (ranges.length < 6) ranges.push([n, n]);
+      else return;
+      count++;
+    }
+  }
+  if (count !== hidden.added || !matchesChangeCounts(file, added, removed)) return;
+  return ranges.map(([start, end]) => start === end ? String(start) : `${start}-${end}`).join(",");
 }
 
 function renderFile(file: DiffFile, usages: SymbolUsage[], level: Level, listedCommits: Set<string> = new Set(), changed: Map<string, Set<number>> = new Map()): { lines: string[]; hidden?: Hidden; allEdits?: boolean; completeHead?: number } {
@@ -2794,6 +2871,7 @@ function renderFile(file: DiffFile, usages: SymbolUsage[], level: Level, listedC
       hidden.added -= assertions.length;
       if (!hidden.added && !hidden.removed) hidden = undefined;
     }
+    if (hidden) hidden.headRanges = missingTestRanges(file, shownHead, hidden);
   }
   if (file.kind === "test" && hidden && !listOnly) lines.push(`... ${hidden.removed + hidden.added} more diff lines not shown (${hidden.removed} removed, ${hidden.added} added); see Not fully shown`);
   if (file.fixtureConsumers?.length) {
@@ -2994,15 +3072,22 @@ function renderQaFocus(result: QaDraftResult, level: Level): string[] {
   if (intents.length) {
     lines.push("== What to verify (QAMap pattern checks, matched heuristically: turn each one that fits this diff into action -> expected result, or dismiss it in one line) ==");
     for (const intent of intents) {
-      lines.push(`- ${clip(intent.title, 160)} (${intent.confidence} confidence${intent.files.length ? `; ${summarizeFiles(intent.files.slice(0, 4))}` : ""})`);
       const stages = [...new Map(intent.lifecycle.map((stage) => [stage.label, stage])).values()].slice(0, 6);
-      if (stages.length) lines.push(`  flow: ${stages.map((stage) => `${stage.kind}: ${clip(stage.label.replace(/\.$/, ""), 90)}`).join(" -> ")}`);
+      const heading = `${clip(intent.title, 160)} (${intent.confidence} confidence${intent.files.length ? `; ${summarizeFiles(intent.files.slice(0, 4))}` : ""})`;
+      // A single action can repeat the same title in all three positions.
+      // Compare the full labels before clipping, preserving other stage kinds.
+      const single = intent.lifecycle.length === 1 && stages[0].kind === "action" && stages[0].label === intent.title
+        && intent.scenarios.length === 1 && intent.scenarios[0].title === intent.title;
+      if (!single) {
+        lines.push(`- ${heading}`);
+        if (stages.length) lines.push(`  flow: ${stages.map((stage) => `${stage.kind}: ${clip(stage.label.replace(/\.$/, ""), 90)}`).join(" -> ")}`);
+      }
       const important = intent.scenarios.filter((scenario) => scenario.priority === "critical");
       const shown = (important.length ? important : intent.scenarios).slice(0, level.scenarios);
       for (const scenario of shown) {
         // A pattern match on a lower-confidence intent is a check to consider, not a critical one.
         const priority = scenario.priority === "critical" && intent.confidence !== "high" ? "check" : scenario.priority;
-        lines.push(`  - [${priority}] ${clip(scenario.title, 160)}`);
+        lines.push(single ? `- [${priority}] ${heading}` : `  - [${priority}] ${clip(scenario.title, 160)}`);
         const checks = [...scenario.assertions.filter((check) => check && !/^Record the expected/.test(check)),
           ...scenario.edgeCases.filter(Boolean).map((edge) => `edge case: ${edge}`)];
         for (const check of checks.slice(0, 3)) lines.push(`      ${clip(check, 180)}`);
@@ -3093,12 +3178,21 @@ function renderReviewQuestions(questions: ReviewQuestion[], limit: number, asser
   if (!questions.length) return [];
   const lines = ["== Open review questions (static evidence; not confirmed defects) =="];
   const omitted = (count: number): string => `- ${count} open review question(s) omitted by byte budget; see Unknowns and references.`;
+  const nextLines: number[] = [];
   let shown = 0;
   for (const item of questions.slice(0, limit)) {
-    const block = [`- [${item.id}] Observation: ${item.observation}`, `  Question: ${item.question}`, `  Next: ${item.next}`];
+    const previous = questions[shown - 1];
+    const shared = previous && !previous.assertionNext && !item.assertionNext
+      && previous.question === item.question && previous.next === item.next;
+    const block = [`- [${item.id}] Observation: ${item.observation}`];
+    if (!shared) block.push(`  Question: ${item.question}`, `  Next: ${item.next}`);
     // Optional questions shrink before the diff; never cut an evidence location in half.
     if (Buffer.byteLength([...lines, ...block, omitted(questions.length - shown - 1), ""].join("\n")) > 1_600) break;
-    lines.push(...block);
+    // Keep every observation and ID above the shared question. Assertion
+    // details stay attached to their own observation, even after a group.
+    if (shared) lines.splice(lines.length - 2, 0, ...block);
+    else lines.push(...block);
+    nextLines.push(lines.length - 1);
     shown++;
   }
   if (shown < questions.length) lines.push(omitted(questions.length - shown));
@@ -3107,7 +3201,7 @@ function renderReviewQuestions(questions: ReviewQuestion[], limit: number, asser
     for (let index = 0; index < shown; index++) {
       const evidence = questions[index].assertionNext;
       if (!evidence) continue;
-      const line = 3 + 3 * index;
+      const line = nextLines[index];
       const updated = `  Next: ${evidence}`;
       const delta = Buffer.byteLength(updated) - Buffer.byteLength(lines[line]);
       if (bytes + delta <= 1_600) { lines[line] = updated; bytes += delta; }
@@ -3116,7 +3210,7 @@ function renderReviewQuestions(questions: ReviewQuestion[], limit: number, asser
   return [...lines, ""];
 }
 
-function briefTail(result: QaDraftResult, files: DiffFile[], usages: Map<string, SymbolUsage[]>, range: string[], blocks: Map<string, RepositoryIndexBlock>, prefix: string, historyIssue?: string): (omitted: string[], partial?: Map<string, Hidden>, questions?: number, assertions?: boolean) => string[] {
+function briefTail(result: QaDraftResult, files: DiffFile[], usages: Map<string, SymbolUsage[]>, range: string[], blocks: Map<string, RepositoryIndexBlock>, prefix: string, historyIssue?: string): (omitted: string[], partial?: Map<string, Hidden>, questions?: number, assertions?: boolean, paths?: "labels") => string[] {
   const questions = collectReviewQuestions(result, files, usages, blocks, prefix);
   const unknown: string[] = historyIssue ? [`- ${historyIssue}`] : [];
   if (result.repositoryImpact?.boundaries.some(boundary => boundary.reason === "repository-snapshot-mismatch")) {
@@ -3143,13 +3237,16 @@ function briefTail(result: QaDraftResult, files: DiffFile[], usages: Map<string,
   if (truncated.length) unknown.push(`- Reference search was capped for: ${truncated.join(", ")}`);
   const kinds = new Map(files.map((file) => [file.path, file.kind]));
   const pairs = new Map(files.map(file => [file.path, file.kind === "source" ? file.blobPair : undefined]));
+  const previousPaths = new Map(files.filter(file => file.previousPath).map(file => [file.path, file.previousPath!]));
   const untracked = new Set(files.filter(file => file.status.startsWith("A?")).map(file => file.path));
   const order: Record<FileKind, number> = { source: 0, test: 1, config: 2, docs: 3, generated: 4, binary: 5 };
-  return (omitted, partial = new Map(), questionLimit = 0, assertions = true) => {
+  return (omitted, partial = new Map(), questionLimit = 0, assertions = true, pathMode) => {
     // Every file the brief does not show in full is named with the command that shows it:
     // a file read at head cannot show removed lines.
     const entries = [...omitted.map((file) => ({ file, text: `${safeText(file)}: diff and references not shown` })),
-      ...[...partial].map(([file, hidden]) => ({ file, text: `${safeText(file)}: ${hidden.removed} removed and ${hidden.added} added diff lines not shown` }))]
+      ...[...partial].map(([file, hidden]) => ({ file, text: hidden.headRanges && !result.includeWorkingTree
+        ? `${safeText(file)}: added only, head lines ${hidden.headRanges}`
+        : `${safeText(file)}: ${hidden.removed} removed and ${hidden.added} added diff lines not shown` }))]
       .sort((a, b) => order[kinds.get(a.file) ?? "config"] - order[kinds.get(b.file) ?? "config"] || (a.file < b.file ? -1 : 1));
     const listed = entries.slice(0, 40);
     // Group only omissions in the visible list. Identical edits do not imply
@@ -3163,23 +3260,45 @@ function briefTail(result: QaDraftResult, files: DiffFile[], usages: Map<string,
       seen.add(pair);
     }
     const groupFor = (file: string) => !partial.has(file) && groups.get(pairs.get(file) ?? "");
-    const labels = listed.map(entry => {
-      const group = groupFor(entry.file);
-      return group ? `${safeText(entry.file)}: group ${group}` : entry.text;
-    });
     const tracked = entries.filter(entry => !untracked.has(entry.file));
     const missingUntracked = entries.filter(entry => untracked.has(entry.file));
-    const shown = new Set<number>();
-    const sources = tracked.filter(entry => {
-      if (kinds.get(entry.file) !== "source") return false;
+    const representatives = new Map<number, number>();
+    const missing: string[] = [];
+    let renamed = false;
+    for (const entry of tracked) {
+      if (!result.includeWorkingTree && partial.get(entry.file)?.headRanges && listed.includes(entry)) continue;
+      // A destination-only diff treats a rename as an addition and loses deletions.
+      const previous = previousPaths.get(entry.file);
+      if (previous) {
+        missing.push(previous);
+        renamed = true;
+      }
       const group = groupFor(entry.file);
-      if (!group || !listed.includes(entry)) return true;
-      if (shown.has(group)) return false;
-      shown.add(group);
-      return true;
-    }).map(entry => entry.file);
+      if (group && listed.includes(entry)) {
+        if (representatives.has(group)) continue;
+        representatives.set(group, missing.length + 1);
+      }
+      missing.push(entry.file);
+    }
     const quotePath = (file: string) => `'${/^:|[*?\\\[]/.test(file) ? ":(literal)" : ""}${file.replace(/'/g, "'\\''")}'`;
-    const command = `git diff ${range[0]} -- ${sources.length && sources.length <= 8 ? sources.map(quotePath).join(" ") : "<file>"}`;
+    // With many replicated files the exact source command can double as the
+    // list of ungrouped omissions. Never suggest diffing an entire directory.
+    const wide = pathMode !== "labels" && groups.size > 0 && entries.length === listed.length
+      && missing.every(file => safeText(file) === file);
+    const exact = wide || (pathMode !== "labels" && missing.length <= 8);
+    const labels = listed.flatMap(entry => {
+      const previous = previousPaths.get(entry.file);
+      if (!exact && previous) return [`${entry.text} (from ${safeText(previous)})`];
+      const group = groupFor(entry.file);
+      if (wide && group) {
+        const index = representatives.get(group)!;
+        return missing[index - 1] === entry.file ? [] : [`${safeText(entry.file)}: group ${group}, same as path ${index} below`];
+      }
+      if (group) return [`${safeText(entry.file)}: group ${group}`];
+      return wide && !partial.has(entry.file) && missing.includes(entry.file) ? [] : [entry.text];
+    });
+    const paths = exact ? missing.map(quotePath).join(" ") : renamed ? "<both paths for each rename, other missing paths>" : "<file>";
+    const command = `git diff ${range[0]}${renamed ? " --find-renames" : ""}${result.includeWorkingTree ? "" : " -U1 --no-ext-diff --no-textconv"} -- ${paths}`;
     const untrackedFile = missingUntracked.length === 1 ? `'${missingUntracked[0].file.replace(/'/g, "'\\''")}'` : "<untracked-file>";
     return [
       ...renderReviewQuestions(questions, questionLimit, assertions),
@@ -3187,7 +3306,7 @@ function briefTail(result: QaDraftResult, files: DiffFile[], usages: Map<string,
       ...(entries.length ? ["== Not fully shown (removed lines appear only in the diff) ==", ...labels.map(label => `- ${label}`),
         ...(groups.size ? ["Same group = identical base files and identical head files. Read edits once per group. Check path-specific imports and callers separately."] : []),
         ...(entries.length > listed.length ? [`- ${entries.length - listed.length} more files: ${summarizeFiles(entries.slice(listed.length).map((entry) => entry.file))}`] : []),
-        ...(tracked.length ? [`- Show them with: ${safeText(command)}`] : []),
+        ...(missing.length ? [`- Show them with: ${safeText(command)}`] : []),
         ...(missingUntracked.length ? [
           `- Show untracked files with: git diff --no-index -- /dev/null ${safeText(untrackedFile)}`,
           "- A no-index diff returns exit code 1 when it finds differences; it does not stage or execute the file.",

@@ -35,23 +35,20 @@ settings on every run. If the shell cannot apply them, stop.
    Use base coordinates for deletions. For other lines, cite the selected head
    or the working tree when reviewing uncommitted changes.
 2. Use the numbered edits as the diff for the lines shown. Reuse exact HEAD
-   lines for citations. Review visible base and head lines in place, even in
-   partial files. When full head source is shown, review it in place. Reuse
-   stated exports and package type unless resolution is unclear. Group
-   missing context, callers and test APIs into one bounded shell command
-   when possible. Prefer git grep -n -E and short line ranges. Limit
-   searches to relevant paths and matching lines. Stop reading once
-   behavior, impact and test imports are supported. For compound conditions,
-   explain in evaluation order which inputs bypass checks, which checks are
-   required and when each fallback runs. For parallel implementations, check
-   only unresolved differences. Expand for omissions, inconsistent evidence
-   or unresolved risks. Reopen the full diff only when needed to resolve
-   them.
-   For every changed behavior, name an input and what the caller got before
-   and gets now. Cover each original fix before new findings. Separate
-   individual results from batch behavior and retries. In the first
-   follow-up, group only missing edits, callers and test dependencies. Skip
-   lines already shown unless they conflict or lack necessary context.
+   lines for citations. Skip lines already shown, even in partial files. Reuse
+   stated exports and package type unless resolution is unclear. Plan one
+   bounded follow-up if needed. Group missing edits (git diff -U1 on exact
+   paths), caller lines and unresolved imports in one shell command. For
+   identical groups read one diff and check path-specific callers separately.
+   Prefer git grep -n -E and short ranges. Expand only for a specific gap,
+   conflict or regression risk. Reopen the full diff only when needed. Stop
+   reading once behavior, impact and test imports are supported. For each
+   change, report one input, the base cause and visible result, then the head
+   result. Trace the same input through guards in order, including defaults.
+   An added test alone cannot establish a prior failure. For batches, compare
+   first failure, retries, retained items and final user impact on both
+   revisions. Distinguish public behavior from internal handling. Separate new
+   regressions.
 3. Look for bugs before planning tests. Before concluding:
    - Recover missing changes under "Not fully shown" with a scoped
      `git diff --no-ext-diff --no-textconv`.
