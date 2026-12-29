@@ -366,6 +366,48 @@ The evaluator judges meaning. Only a complete set of aligned decisions with
 recorded assertion sites, both operands and distinct passing and failing
 revisions exits successfully. This diagnostic leaves the original benchmark grades unchanged.
 
+### Review passing controls against report claims
+
+Give an independent reviewer the blinded source, report and control output.
+Keep author, arm, prior decisions and scores hidden. Use the same run files
+as above, with evaluator-owned decisions stored separately.
+
+```sh
+node scripts/agent-bench/authoring-assertions.mjs RUN_DIR --controls
+node scripts/agent-bench/authoring-assertions.mjs RUN_DIR --controls --review controls.json
+```
+
+Only tests passing on head, base and head again appear. Each ID binds the
+source, parsed receipt, exact report, test name, registration line, stage
+indices and candidate calls. For each ID, review the full test and choose
+the strongest applicable decision, prioritizing contradictions. For
+`contradiction` or `consistent`, copy the exact claim from one of the four
+report fields above, identify its revision (`base`, `head` or `both`) and
+copy the relevant candidate including its one-based line and column.
+
+```json
+{
+  "controls": [{
+    "id": "<control id>",
+    "alignment": "contradiction",
+    "phase": "base",
+    "field": "findings",
+    "quote": "Base rejects one item.",
+    "assertion": { "line": 5, "column": 3, "excerpt": "assert.deepEqual(queue(1), [1])" },
+    "reason": "The one-item check passed on base and both head runs."
+  }]
+}
+```
+
+A passing event describes the whole test. Candidates are direct synchronous
+Node assertions in simple, statically named tests. No runtime operands or
+branch coverage are inferred. Check that the input, path and expectation
+actually address the claim. When uncertain, supply only `id`, `alignment`
+(`unclear`) and `reason`. Use `unreported` if the report makes no related
+claim. Only `consistent` exits successfully, requiring positive support
+without a contradiction or unresolved control. Stable checks never earn
+fix credit or change existing grades.
+
 ### Regrade a study of fixes with additional regressions
 
 For a retrospective comparison, keep the original scores and use the
