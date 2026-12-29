@@ -48,7 +48,9 @@ export const safeRuntimeModule = (value: string): boolean => safeModule(value)
 // Parse syntax only. No compiler configuration, imports, or application code is executed.
 export function collectSourceStructure(file: string, input: string | ts.SourceFile): SourceStructure {
   try {
-    return collectSourceStructureSyntax(typeof input === "string" ? ts.createSourceFile(file, input, ts.ScriptTarget.Latest, true) : input);
+    return typeof input === "string"
+      ? collectSourceStructureSyntax(ts.createSourceFile(file, input, ts.ScriptTarget.Latest), true)
+      : collectSourceStructureSyntax(input, false);
   } catch {
     return { declarations: [], imports: [], exports: [], references: [], tests: [], routes: [], gaps: [
       { line: 1, kind: "parse-error" },
@@ -57,7 +59,7 @@ export function collectSourceStructure(file: string, input: string | ts.SourceFi
   }
 }
 
-function collectSourceStructureSyntax(source: ts.SourceFile): SourceStructure {
+function collectSourceStructureSyntax(source: ts.SourceFile, linkParents: boolean): SourceStructure {
   const result: SourceStructure = { declarations: [], imports: [], exports: [], references: [], tests: [], routes: [], gaps: [] };
   const owners = new Map<ts.Node, string>();
   const line = (node: ts.Node): number => source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
@@ -135,6 +137,8 @@ function collectSourceStructureSyntax(source: ts.SourceFile): SourceStructure {
       if (known.has(node.text)) candidates.push(node);
       return;
     }
+    // Other tokens cannot introduce bindings, references or calls.
+    if (node.kind <= ts.SyntaxKind.LastToken) return;
     if (ts.isCallExpression(node)) candidates.push(node);
     const scope = isScope(node) ? node : parent;
     if (scope !== parent) scopes.set(scope, new Set());
@@ -157,7 +161,12 @@ function collectSourceStructureSyntax(source: ts.SourceFile): SourceStructure {
     } else if (ts.isParameter(node) || ts.isBindingElement(node)) bindName(node.name, scope);
     else if ((ts.isFunctionExpression(node) || ts.isClassExpression(node)) && node.name) scopes.get(scope)?.add(node.name.text);
     else if ((ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) && node.name) scopes.get(parent)?.add(node.name.text);
-    ts.forEachChild(node, (child) => bind(child, scope));
+    // Link the freshly parsed tree during binding, avoiding a separate traversal
+    // by the parser. A caller's existing syntax tree is read-only.
+    ts.forEachChild(node, (child) => {
+      if (linkParents) (child as { parent: ts.Node }).parent = node;
+      bind(child, scope);
+    });
   };
   scopes.set(source, new Set());
   bind(source, source);
