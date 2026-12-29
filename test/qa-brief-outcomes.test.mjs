@@ -116,6 +116,14 @@ test("a caller's immediate fallback and replacement retry gates take priority as
   assert.equal(outcomeContext([sample], room - 1), "");
 });
 
+test("a retry example inside a visible block comment is not evidence of a caller change", () => {
+  const changed = [...caller, ...attempts];
+  const example = [" /* old example", ...changed, " */"];
+  assert.equal(outcomeContext([file(example)], 800), "");
+  assert.match(outcomeContext([file([...example, ...changed])], 800), /-14\|const receipt/);
+  assert.match(outcomeContext([file([" const glob = 'src/*';", ...changed])], 800), /-10\|const receipt/);
+});
+
 test("retry gates require one contiguous replacement in a single scope and a guard on the call result", () => {
   const before = file(caller), after = file(attempts);
   assert.equal(outcomeContext([before, after], 800), "");

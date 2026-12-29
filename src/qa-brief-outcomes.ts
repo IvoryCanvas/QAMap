@@ -105,11 +105,19 @@ export function outcomeContext(files: Source[], room: number): string {
       sourceBudget -= lines.length;
       let base = hunk.oldStart, head = hunk.newStart;
       let exit = "";
+      // Track visible block-comment boundaries separately on each side.
+      // Example code inside a comment must not prompt a retry investigation.
+      let baseComment = false, headComment = false;
       for (const [index, line] of lines.entries()) {
         if (order && failure && guard && value && retry) break outer;
         const text = line.slice(1, 181).trim();
         // A hunk can span adjacent functions. Only pair a contiguous replacement.
-        const readable = safe(line);
+        if (text.startsWith("/*") || text.includes("*/")) {
+          const open = text.startsWith("/*") && !text.includes("*/");
+          if (!line.startsWith("+")) baseComment = open;
+          if (!line.startsWith("-")) headComment = open;
+        }
+        const readable = safe(line) && !(line.startsWith("-") ? baseComment : headComment);
         if (!readable || !/^[+-]/.test(line) || /^(?:}|(?:export\s+)?(?:async\s+)?function\b)|\{$/.test(text)) exit = "";
         if (readable) {
           if (line.startsWith("-") && /^if\s*\(.*\)\s*(?:return|throw)\b/.test(text)) {
@@ -118,8 +126,8 @@ export function outcomeContext(files: Source[], room: number): string {
               guard = `Recheck inputs excluded at base (${file.path})\n${exit}\n`;
             }
           }
-          if (!retry && line.startsWith("-")) retry = retryContext(file.path, lines, index, base, head);
-          if (!value && line.startsWith("-")) value = fallback(file.path, lines, index, base, head);
+          if (!retry && !headComment && line.startsWith("-")) retry = retryContext(file.path, lines, index, base, head);
+          if (!value && !headComment && line.startsWith("-")) value = fallback(file.path, lines, index, base, head);
           if (line.startsWith("+")) {
             if (!failure && exit && /^(?:if\s*\([^;{}]*\)\s*)?[A-Za-z_$][\w$]*\.(?:set|push|add)\(/.test(text)) {
               failure = `Check what callers receive if one item fails, including other items (${file.path})\n${exit}\n`;

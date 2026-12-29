@@ -305,9 +305,9 @@ async function renderBrief(result: QaDraftResult, maxBytes: number, root: string
     const trail = await testImportTrail(files, changed, graph, sizeOf, room).catch(() => "");
     return outcomeCoverage(covered + shown + trail, body);
   };
-  const assemble = (body: RenderedChanges, level: Level, questionLimit = 0, assertions = true): string => [...header,
+  const assemble = (body: RenderedChanges, level: Level, questionLimit = 0, assertions = true, paths?: "labels"): string => [...header,
     ...(isPartial(body) ? [partialNotice, ""] : []),
-    ...body.lines, ...focus(level, body.shownTests), ...tail(body.omitted, body.partial, questionLimit, assertions)].join("\n") + "\n";
+    ...body.lines, ...focus(level, body.shownTests), ...tail(body.omitted, body.partial, questionLimit, assertions, paths)].join("\n") + "\n";
   const hasGuardAssertions = files.some(file => file.questions?.some(item => item.assertionNext));
   // Before a list-only level hides tests, try a lossless changed-row view.
   let partialFit: string | undefined;
@@ -365,13 +365,15 @@ async function renderBrief(result: QaDraftResult, maxBytes: number, root: string
     && !files.some(file => file.signals && body.lines.includes(file.signals))) {
     body.lines = ["== Changes ==", "See the omitted files and paths below.", ""];
   }
-  let text = assemble(body, level);
-  // The actual omission list can cost more than the all-omitted estimate
-  // (a folded test has its own ranges). Preserve the recovery paths first.
-  if (Buffer.byteLength(text) > maxBytes) {
-    const empty = renderChanges(files, usages, level, 0, changed);
-    text = assemble(empty, level);
-  }
+  // An exact command can cost more than the all-omitted estimate. Try
+  // standalone path labels before dropping evidence. They also survive
+  // line-based truncation when the command itself cannot fit.
+  const fitRecovery = (changes: RenderedChanges) => {
+    const full = assemble(changes, level);
+    return Buffer.byteLength(full) <= maxBytes ? full : assemble(changes, level, 0, false, "labels");
+  };
+  let text = fitRecovery(body);
+  if (Buffer.byteLength(text) > maxBytes) text = fitRecovery(renderChanges(files, usages, level, 0, changed));
   return withEntry(truncateToBytes(text, maxBytes, range), true);
 }
 
@@ -3208,7 +3210,7 @@ function renderReviewQuestions(questions: ReviewQuestion[], limit: number, asser
   return [...lines, ""];
 }
 
-function briefTail(result: QaDraftResult, files: DiffFile[], usages: Map<string, SymbolUsage[]>, range: string[], blocks: Map<string, RepositoryIndexBlock>, prefix: string, historyIssue?: string): (omitted: string[], partial?: Map<string, Hidden>, questions?: number, assertions?: boolean) => string[] {
+function briefTail(result: QaDraftResult, files: DiffFile[], usages: Map<string, SymbolUsage[]>, range: string[], blocks: Map<string, RepositoryIndexBlock>, prefix: string, historyIssue?: string): (omitted: string[], partial?: Map<string, Hidden>, questions?: number, assertions?: boolean, paths?: "labels") => string[] {
   const questions = collectReviewQuestions(result, files, usages, blocks, prefix);
   const unknown: string[] = historyIssue ? [`- ${historyIssue}`] : [];
   if (result.repositoryImpact?.boundaries.some(boundary => boundary.reason === "repository-snapshot-mismatch")) {
@@ -3238,7 +3240,7 @@ function briefTail(result: QaDraftResult, files: DiffFile[], usages: Map<string,
   const previousPaths = new Map(files.filter(file => file.previousPath).map(file => [file.path, file.previousPath!]));
   const untracked = new Set(files.filter(file => file.status.startsWith("A?")).map(file => file.path));
   const order: Record<FileKind, number> = { source: 0, test: 1, config: 2, docs: 3, generated: 4, binary: 5 };
-  return (omitted, partial = new Map(), questionLimit = 0, assertions = true) => {
+  return (omitted, partial = new Map(), questionLimit = 0, assertions = true, pathMode) => {
     // Every file the brief does not show in full is named with the command that shows it:
     // a file read at head cannot show removed lines.
     const entries = [...omitted.map((file) => ({ file, text: `${safeText(file)}: diff and references not shown` })),
@@ -3264,7 +3266,7 @@ function briefTail(result: QaDraftResult, files: DiffFile[], usages: Map<string,
     const missing: string[] = [];
     let renamed = false;
     for (const entry of tracked) {
-      if (!result.includeWorkingTree && partial.get(entry.file)?.headRanges) continue;
+      if (!result.includeWorkingTree && partial.get(entry.file)?.headRanges && listed.includes(entry)) continue;
       // A destination-only diff treats a rename as an addition and loses deletions.
       const previous = previousPaths.get(entry.file);
       if (previous) {
@@ -3281,9 +3283,9 @@ function briefTail(result: QaDraftResult, files: DiffFile[], usages: Map<string,
     const quotePath = (file: string) => `'${/^:|[*?\\\[]/.test(file) ? ":(literal)" : ""}${file.replace(/'/g, "'\\''")}'`;
     // With many replicated files the exact source command can double as the
     // list of ungrouped omissions. Never suggest diffing an entire directory.
-    const wide = groups.size > 0 && entries.length === listed.length
+    const wide = pathMode !== "labels" && groups.size > 0 && entries.length === listed.length
       && missing.every(file => safeText(file) === file);
-    const exact = wide || missing.length <= 8;
+    const exact = wide || (pathMode !== "labels" && missing.length <= 8);
     const labels = listed.flatMap(entry => {
       const previous = previousPaths.get(entry.file);
       if (!exact && previous) return [`${entry.text} (from ${safeText(previous)})`];

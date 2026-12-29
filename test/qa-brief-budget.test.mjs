@@ -76,6 +76,47 @@ test("partial briefs group replicated edits only when both committed files match
   assert.doesNotMatch(dirty, /Same group|fields\.ts: group/);
 });
 
+test("a folded test beyond the range list still gets a recovery command", async () => {
+  const head = {};
+  for (let i = 0; i < 41; i++) {
+    head[`test/row${String(i).padStart(2, "0")}.test.js`] = `record(${i}, "something long enough to fold");\n`.repeat(120);
+  }
+  const brief = await (await fixture({ "src/index.js": "export {};\n" }, head))(16000);
+  assert.match(brief, /test\/row39\.test\.js: added only, head lines/);
+  assert.match(brief, /Show them with: git diff .* -- 'test\/row40\.test\.js'$/m);
+  assert.doesNotMatch(brief, /All changed text lines shown/);
+});
+
+test("a truncated grouped diff names paths without pointing at a missing command", async () => {
+  const base = {}, head = {};
+  for (let i = 0; i < 40; i++) {
+    const file = `src/module${String(i).padStart(2, "0")}/${"a".repeat(86)}.js`;
+    base[file] = `record(${i === 1 ? 0 : i}, false);\n`.repeat(80);
+    head[file] = `record(${i === 1 ? 0 : i}, true);\n`.repeat(80);
+  }
+  const brief = await (await fixture(base, head))(4000);
+  assert.match(brief, /brief truncated/);
+  assert.match(brief, /- src\/module00\/a+\.js: group 1/);
+  assert.match(brief, /- src\/module10\/a+\.js: diff and references not shown/);
+  assert.doesNotMatch(brief, /same as path \d+ below|All changed text lines shown/);
+});
+
+test("a long recovery command yields to the source changes and folded test assertion", async () => {
+  const base = {}, head = {};
+  for (let i = 0; i < 10; i++) {
+    const file = `src/${"a".repeat(40)}${i}.ts`;
+    const content = i === 0 ? "send(0" : i === 1 ? "record(1" : `record('${"x".repeat(5000)}', ${i}`;
+    base[file] = `${content}, false);\n`;
+    head[file] = `${content}, true);\n`;
+  }
+  head["test/result.test.ts"] = "consume();\n".repeat(300) + "expect(count).toBe(42);\n" + "consume();\n".repeat(499);
+  const brief = await (await fixture(base, head))(4000);
+  assert.match(brief, /\+301\|expect\(count\).toBe\(42\)/);
+  assert.match(brief, /send\(0, true\)/);
+  assert.match(brief, /record\(1, true\)/);
+  assert.match(brief, /Show them with: git diff .* -- <file>/);
+});
+
 test("the recovery diff includes both paths for a renamed test with hidden deletions", async () => {
   const from = "test/old[1].test.ts", to = "test/next.test.ts";
   const lines = Array.from({ length: 400 }, (_, n) => `  expect(result[${n}]).toEqual("original value ${n}");`);
