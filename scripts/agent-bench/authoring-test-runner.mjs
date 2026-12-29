@@ -27,26 +27,82 @@ const safePath = (file) => typeof file === "string" && relativePath.test(file)
 // IPC, without inspecting getters or turning diagnostic strings into evidence.
 const assertionPreload = `import { AssertionError } from 'node:assert';
 import { afterEach } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { types } from 'node:util';
-const { getOwnPropertyDescriptor, getPrototypeOf, hasOwn, keys } = Object;
-const { isNativeError, isProxy } = types;
+const { getOwnPropertyDescriptor, getPrototypeOf, hasOwn, is } = Object;
+const { isFinite } = Number;
+const { isNativeError, isProxy, isMap } = types;
 const own = (object, key) => getOwnPropertyDescriptor(object, key)?.value;
+const file = process.argv[1], url = pathToFileURL(file).href;
+const stackGetter = getOwnPropertyDescriptor(new Error(), 'stack')?.get;
+const { apply, ownKeys } = Reflect;
+function assertionSite(cause, message) {
+  try {
+    if (typeof message !== 'string' || typeof stackGetter !== 'function'
+        || getOwnPropertyDescriptor(cause, 'stack')?.get !== stackGetter) return;
+    const stack = apply(stackGetter, cause, []);
+    // Discard the entire message, including any frame-like lines it contains.
+    const header = 'AssertionError [ERR_ASSERTION]: ' + message + '\\n';
+    if (typeof stack !== 'string' || !stack.startsWith(header)) return;
+    for (const frame of stack.slice(header.length).split('\\n', 20)) {
+      const match = /^    at (?:.* \\(|(?:async )?)([^()]+):([1-9]\\d*):([1-9]\\d*)\\)?$/.exec(frame);
+      if (!match) return;
+      if (match[1].startsWith('node:')) continue;
+      // Do not attribute a helper's failure to the authored caller.
+      if (match[1] !== file && match[1] !== url) return;
+      const assertionLine = Number(match[2]), assertionColumn = Number(match[3]);
+      if (Number.isSafeInteger(assertionLine) && Number.isSafeInteger(assertionColumn))
+        return { assertionLine, assertionColumn };
+      return;
+    }
+  } catch {}
+}
+// Preserve common non-JSON controls without invoking repository getters,
+// iterators or inspection hooks. These strings never satisfy a value oracle.
+const eachEntry = Map.prototype.forEach, encode = JSON.stringify;
+function diagnosticOperand(error, key) {
+  const field = getOwnPropertyDescriptor(error, key);
+  if (!field || !hasOwn(field, 'value')) return;
+  const value = field.value;
+  if (value === undefined) return 'undefined';
+  if (!isMap(value) || isProxy(value) || ownKeys(value).length) return;
+  try {
+    const pairs = [];
+    const scalar = v => {
+      if (v === null || typeof v === 'boolean' || (typeof v === 'string' && v.length <= 2048)
+          || (isFinite(v) && !is(v, -0))) return encode(v);
+      throw new TypeError();
+    };
+    apply(eachEntry, value, [(v, k) => {
+      if (pairs.length >= 32) throw new RangeError();
+      pairs.push(scalar(k) + ' => ' + scalar(v));
+    }]);
+    const text = 'Map(' + pairs.length + ') { ' + pairs.join(', ') + ' }';
+    if (text.length <= 2048) return text;
+  } catch {}
+}
 function operand(value) {
   let remaining = 2048;
   const seen = new WeakSet();
   function copy(item, depth) {
     if (--remaining < 0 || depth > 64) throw new RangeError();
     if (typeof item === 'string' && (remaining -= item.length) < 0) throw new RangeError();
-    if (item === null || ['string', 'number', 'boolean', 'undefined'].includes(typeof item)) return item;
+    // Omit the entire operand if JSON would silently drop or change a value.
+    if (item === null || typeof item === 'string' || typeof item === 'boolean') return item;
+    if (isFinite(item) && !is(item, -0)) return item;
     if (typeof item !== 'object' || isProxy(item) || seen.has(item)) throw new TypeError();
     const array = Array.isArray(item);
     if (array ? item.length > remaining : ![null, Object.prototype].includes(getPrototypeOf(item))) throw new TypeError();
+    const fields = ownKeys(item);
+    // Array indices precede "length", then any extra own fields.
+    if (array && (fields.length !== item.length + 1 || fields.pop() !== 'length')) throw new TypeError();
     seen.add(item);
     const result = array ? new Array(item.length) : Object.create(null);
-    for (const key of keys(item)) {
+    for (const key of fields) {
+      if (typeof key !== 'string') throw new TypeError();
       if (key.length > 2048 || (!array && (remaining -= key.length) < 0)) throw new RangeError();
       const field = getOwnPropertyDescriptor(item, key);
-      if (!field || !hasOwn(field, 'value')) throw new TypeError();
+      if (!field?.enumerable || !hasOwn(field, 'value')) throw new TypeError();
       Object.defineProperty(result, key, { value: copy(field.value, depth + 1), enumerable: true });
     }
     seen.delete(item);
@@ -74,7 +130,11 @@ afterEach(({ error }) => {
     return;
   }
   const message = own(cause, 'message');
+  const operator = own(cause, 'operator');
   error.cause = { name, code, message: typeof message === 'string' ? message.slice(0, 2048) : undefined,
+    ...(code === 'ERR_ASSERTION' && { ...assertionSite(cause, message),
+      operator: typeof operator === 'string' && operator.length <= 64 && operator.trim() ? operator : undefined,
+      actualInspect: diagnosticOperand(cause, 'actual'), expectedInspect: diagnosticOperand(cause, 'expected') }),
     actual: operand(own(cause, 'actual')), expected: operand(own(cause, 'expected')) };
 });
 `;
@@ -98,6 +158,8 @@ for await (const { type, data } of stream) {
     const cause = error?.cause;
     publish({ type, name: data.name, line: data.line, failureType: error?.failureType,
       error: cause && { name: cause.name, code: cause.code, message: typeof cause.message === 'string' ? cause.message.slice(0, 2048) : undefined,
+        assertionLine: cause.assertionLine, assertionColumn: cause.assertionColumn, operator: cause.operator,
+        actualInspect: cause.actualInspect, expectedInspect: cause.expectedInspect,
         actual: boundedValue(cause.actual), expected: boundedValue(cause.expected) } });
   }
   if (type === 'test:stdout' || type === 'test:stderr') process.stderr.write(data.message);

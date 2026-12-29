@@ -312,6 +312,60 @@ and an optional evaluator `review`. It uses the same isolation as the
 single-fix grader and returns a `receipt` once execution starts. The offline
 command can apply a review to that receipt after inspection.
 
+### Check which assertion failed
+
+For each run directory containing `qa.test.mjs`, `grade.json` and `report.json`,
+inspect the stored failures before crediting any report claim.
+
+```sh
+node scripts/agent-bench/authoring-assertions.mjs RUN_DIR
+node scripts/agent-bench/authoring-assertions.mjs RUN_DIR --replay replay.json
+node scripts/agent-bench/authoring-assertions.mjs RUN_DIR --replay replay.json --review decisions.json
+```
+
+The command parses source without executing it. A test's `line` identifies its
+registration. The output lists candidate calls within that named test and
+groups identical failures in both head runs. Missing JSON operands can occur
+for complex values. The runner includes a diagnostic for explicit `undefined`
+and small maps with scalar entries. Values that JSON would distort are
+omitted. The runner records a direct assertion location when a native stack
+points into the authored file. Treat it as supporting evidence only. It does
+not change a test's outcome or authenticate the source of an error.
+
+A separate evaluator-owned replay may add one-based `assertionLine`,
+`assertionColumn`, `operator` and bounded `actualInspect` and `expectedInspect`
+strings to event errors. It must preserve the source hash, stage sequence,
+test identities, outcomes and original error fields. The recorded position
+and operator must identify a direct Node assertion in the test. For template
+names, the recorded site must match the registration line, the runtime name
+must be stable across stages, and the literal fragments must match in order.
+The reviewer never evaluates interpolations. Helpers and other dynamic
+registrations may remain unresolved. Keep the original files intact.
+
+Review each failure against the trigger and result described in the report.
+For instance, rejection of a valid input and acceptance of an invalid input
+are distinct claims even when tested together. Copy each event ID into a
+separate evaluator file. The ID binds the test source, report and failure
+details, including the recorded site. Use one entry per displayed event.
+
+```json
+{
+  "events": [{
+    "id": "<event id>",
+    "alignment": "mismatch",
+    "field": "findings",
+    "quote": "Base rejects a valid input.",
+    "reason": "The second assertion failed because base accepted an invalid input."
+  }]
+}
+```
+
+Use `aligned` or `mismatch` with an exact excerpt from `findings`, `impact`,
+`intent` or `edge`. Use `unreported` or `unclear` with a reason when appropriate.
+The evaluator judges meaning. Only a complete set of aligned decisions with
+recorded assertion sites, both operands and distinct passing and failing
+revisions exits successfully. This diagnostic leaves the original benchmark grades unchanged.
+
 ### Regrade a study of fixes with additional regressions
 
 For a retrospective comparison, keep the original scores and use the
