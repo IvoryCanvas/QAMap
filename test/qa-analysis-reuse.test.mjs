@@ -4,6 +4,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import ts from "typescript";
 import { collectProjectFiles, withProjectScanMemo } from "../dist/fs.js";
 import { collectSourceStructure } from "../dist/source-structure.js";
 import { collectAddedDiffEvidence, collectTestPlanComparison, generateTestPlan } from "../dist/test-plan.js";
@@ -66,4 +67,23 @@ test("deferred reference resolution sees later local bindings and preserves regi
   assert.deepEqual(result.routes.map(route => route.handler), ["handle", undefined, "handle"]);
   assert.deepEqual(result.references.filter(ref => ref.name === "handle").map(ref => [ref.line, ref.registration]),
     [[2, true], [4, true]]);
+});
+
+test("binding a fresh parse matches a caller's read-only tree for nested scopes and dynamic imports", () => {
+  const file = "routes.ts";
+  const text = [
+    "import { handle } from './handler';",
+    "export const load = (target: string) => import(target);",
+    "function render() { if (ready) { var handle = local; } return handle(); }",
+    "router.post('/next', handle);",
+    "load('./route.js');",
+  ].join("\n");
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+  const expected = collectSourceStructure(file, source);
+  assert.deepEqual(expected.declarations.find(item => item.name === "load").runtimeLoads, [{ line: 2, parameter: 0 }]);
+  assert.deepEqual(expected.references.filter(item => item.name === "handle").map(item => item.line), [4]);
+  // A pre-parsed tree may already belong to another analysis.
+  for (const statement of source.statements) Object.freeze(statement);
+  assert.deepEqual(collectSourceStructure(file, source), expected);
+  assert.deepEqual(collectSourceStructure(file, text), expected);
 });
