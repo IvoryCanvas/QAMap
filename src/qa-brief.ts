@@ -3070,15 +3070,22 @@ function renderQaFocus(result: QaDraftResult, level: Level): string[] {
   if (intents.length) {
     lines.push("== What to verify (QAMap pattern checks, matched heuristically: turn each one that fits this diff into action -> expected result, or dismiss it in one line) ==");
     for (const intent of intents) {
-      lines.push(`- ${clip(intent.title, 160)} (${intent.confidence} confidence${intent.files.length ? `; ${summarizeFiles(intent.files.slice(0, 4))}` : ""})`);
       const stages = [...new Map(intent.lifecycle.map((stage) => [stage.label, stage])).values()].slice(0, 6);
-      if (stages.length) lines.push(`  flow: ${stages.map((stage) => `${stage.kind}: ${clip(stage.label.replace(/\.$/, ""), 90)}`).join(" -> ")}`);
+      const heading = `${clip(intent.title, 160)} (${intent.confidence} confidence${intent.files.length ? `; ${summarizeFiles(intent.files.slice(0, 4))}` : ""})`;
+      // A single action can repeat the same title in all three positions.
+      // Compare the full labels before clipping, preserving other stage kinds.
+      const single = intent.lifecycle.length === 1 && stages[0].kind === "action" && stages[0].label === intent.title
+        && intent.scenarios.length === 1 && intent.scenarios[0].title === intent.title;
+      if (!single) {
+        lines.push(`- ${heading}`);
+        if (stages.length) lines.push(`  flow: ${stages.map((stage) => `${stage.kind}: ${clip(stage.label.replace(/\.$/, ""), 90)}`).join(" -> ")}`);
+      }
       const important = intent.scenarios.filter((scenario) => scenario.priority === "critical");
       const shown = (important.length ? important : intent.scenarios).slice(0, level.scenarios);
       for (const scenario of shown) {
         // A pattern match on a lower-confidence intent is a check to consider, not a critical one.
         const priority = scenario.priority === "critical" && intent.confidence !== "high" ? "check" : scenario.priority;
-        lines.push(`  - [${priority}] ${clip(scenario.title, 160)}`);
+        lines.push(single ? `- [${priority}] ${heading}` : `  - [${priority}] ${clip(scenario.title, 160)}`);
         const checks = [...scenario.assertions.filter((check) => check && !/^Record the expected/.test(check)),
           ...scenario.edgeCases.filter(Boolean).map((edge) => `edge case: ${edge}`)];
         for (const check of checks.slice(0, 3)) lines.push(`      ${clip(check, 180)}`);
@@ -3169,12 +3176,21 @@ function renderReviewQuestions(questions: ReviewQuestion[], limit: number, asser
   if (!questions.length) return [];
   const lines = ["== Open review questions (static evidence; not confirmed defects) =="];
   const omitted = (count: number): string => `- ${count} open review question(s) omitted by byte budget; see Unknowns and references.`;
+  const nextLines: number[] = [];
   let shown = 0;
   for (const item of questions.slice(0, limit)) {
-    const block = [`- [${item.id}] Observation: ${item.observation}`, `  Question: ${item.question}`, `  Next: ${item.next}`];
+    const previous = questions[shown - 1];
+    const shared = previous && !previous.assertionNext && !item.assertionNext
+      && previous.question === item.question && previous.next === item.next;
+    const block = [`- [${item.id}] Observation: ${item.observation}`];
+    if (!shared) block.push(`  Question: ${item.question}`, `  Next: ${item.next}`);
     // Optional questions shrink before the diff; never cut an evidence location in half.
     if (Buffer.byteLength([...lines, ...block, omitted(questions.length - shown - 1), ""].join("\n")) > 1_600) break;
-    lines.push(...block);
+    // Keep every observation and ID above the shared question. Assertion
+    // details stay attached to their own observation, even after a group.
+    if (shared) lines.splice(lines.length - 2, 0, ...block);
+    else lines.push(...block);
+    nextLines.push(lines.length - 1);
     shown++;
   }
   if (shown < questions.length) lines.push(omitted(questions.length - shown));
@@ -3183,7 +3199,7 @@ function renderReviewQuestions(questions: ReviewQuestion[], limit: number, asser
     for (let index = 0; index < shown; index++) {
       const evidence = questions[index].assertionNext;
       if (!evidence) continue;
-      const line = 3 + 3 * index;
+      const line = nextLines[index];
       const updated = `  Next: ${evidence}`;
       const delta = Buffer.byteLength(updated) - Buffer.byteLength(lines[line]);
       if (bytes + delta <= 1_600) { lines[line] = updated; bytes += delta; }
