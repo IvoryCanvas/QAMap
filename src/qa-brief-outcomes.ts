@@ -47,7 +47,7 @@ function retryContext(path: string, lines: string[], index: number, base: number
       loop = quote;
     } else if (body === "}") {
       if (!gates) break;
-      return `Compare the base caller's fallback and head retry conditions (${path})\n-${base}|${lines[index].slice(1).trim()}\n-${base + 1}|${guard.slice(1).trim()}\n${loop}${gates}`;
+      return `Trace the first failure on both revisions. Does the caller retry or return immediately? What reaches the user after the last attempt? (${path})\n-${base}|${lines[index].slice(1).trim()}\n-${base + 1}|${guard.slice(1).trim()}\n${loop}${gates}`;
     } else {
       indent ||= /^\s+/.exec(body)?.[0] ?? "";
       if (!indent || !body.startsWith(indent) || /\bfunction\b|=>\s*\{|\/\*/.test(body) || body.split("`").length % 2 === 0) break;

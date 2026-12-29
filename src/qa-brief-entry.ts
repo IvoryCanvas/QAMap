@@ -104,7 +104,8 @@ function inspector(snapshot: Snapshot) {
       const named = bindings && (ts.isNamedImports(bindings) || ts.isNamedExports(bindings)) ? bindings.elements : [];
       const required = named.filter(item => !item.isTypeOnly).map(item => (item.propertyName ?? item.name).text);
       if (ts.isImportDeclaration(statement) && statement.importClause?.name) required.push("default");
-      if (named.length && !required.length) continue;
+      // Inline type specifiers erase to an empty import/export in Node.
+      // Unlike a type-only clause, the module still has to resolve.
       if (!ts.isStringLiteral(statement.moduleSpecifier)) return;
       const spec = statement.moduleSpecifier.text;
       if (spec.startsWith("node:") && isBuiltin(spec)) continue;

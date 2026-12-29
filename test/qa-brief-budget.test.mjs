@@ -24,6 +24,10 @@ async function fixture(base, head, { untracked = false } = {}) {
   const git = (...args) => exec("git", args, { cwd: root, env });
   const write = async files => {
     for (const [name, contents] of Object.entries(files)) {
+      if (contents === null) {
+        await fs.unlink(path.join(root, name));
+        continue;
+      }
       await fs.mkdir(path.dirname(path.join(root, name)), { recursive: true });
       await fs.writeFile(path.join(root, name), contents);
     }
@@ -70,6 +74,16 @@ test("partial briefs group replicated edits only when both committed files match
   assert.match(committed, /Show them with: git diff .*':\(literal\)src\/z\[1\]\.ts'/);
   const dirty = await (await fixture(base, head, { untracked: true }))(6000);
   assert.doesNotMatch(dirty, /Same group|fields\.ts: group/);
+});
+
+test("the recovery diff includes both paths for a renamed test with hidden deletions", async () => {
+  const from = "test/old[1].test.ts", to = "test/next.test.ts";
+  const lines = Array.from({ length: 400 }, (_, n) => `  expect(result[${n}]).toEqual("original value ${n}");`);
+  const changed = lines.map((line, n) => n % 3 === 0 ? line.replace("original", "updated") : line);
+  const show = await fixture({ [from]: lines.join("\n") + "\n" }, { [from]: null, [to]: changed.join("\n") + "\n" });
+  const brief = await show(4000);
+  assert.match(brief, /Show them with: git diff .*--find-renames .*-- ':\(literal\)test\/old\[1\]\.test\.ts' 'test\/next\.test\.ts'/);
+  assert.doesNotMatch(brief, /added only, head lines/);
 });
 
 test("missing added test ranges exclude inline assertions and never hide removals", async () => {

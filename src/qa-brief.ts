@@ -121,6 +121,21 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
   // Git resolves directory symlinks, so compare canonical paths on both sides.
   const root = await fs.realpath(result.root);
   const top = await fs.realpath((await git(root, ["rev-parse", "--show-toplevel"])).trim());
+  const blobs = createBlobReader(top);
+  const sizes = createBlobReader(top, true);
+  try {
+    return await renderBrief(result, maxBytes, root, top, blobs.read, sizes.read);
+  } finally {
+    // An embedded host may stay alive for many briefs. Close both pipes even
+    // when assembly fails and wait for Git to release the repository.
+    await Promise.all([blobs.close(), sizes.close()]);
+  }
+}
+
+type BlobRead = (spec: string) => Promise<string | undefined>;
+
+async function renderBrief(result: QaDraftResult, maxBytes: number, root: string, top: string,
+  readBlob: BlobRead, blobSize: BlobRead): Promise<string> {
   const workspace = await fs.realpath(result.analysisScope.workspaceRoot || root);
   const workspacePrefix = toPosix(path.relative(top, workspace));
   const [baseSha, headSha] = result.includeWorkingTree ? [undefined, undefined] : await Promise.all(
@@ -130,7 +145,7 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
     ? [(await git(top, ["merge-base", result.base, result.head])).trim()]
     : [`${result.base}...${result.head}`];
   const evidenceRange = baseSha && headSha ? [`${baseSha}...${headSha}`] : range;
-  const reader = createReader(top, headSha);
+  const reader = createReader(top, readBlob, headSha);
   // An explicit subdirectory narrows the reviewed diff; references still span the repository.
   const scope = toPosix(path.relative(top, root));
   const scoped = scope && !scope.startsWith("..") ? scope : "";
@@ -217,12 +232,11 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
     ...renderChangedTestContracts(result, shownTests, focusBudget),
   ];
   // Optional coverage and module details must never displace a diff, assertion or caller.
-  const blobSize = createBlobReader(top, true);
   const compareOutcomes = Boolean(headSha && baseSha)
     && files.some(file => file.kind === "source" && !file.binary && (file.added || file.deleted));
   // Keep the recovery instruction and the comparison in the same space for large diffs.
   const partialNotice = compareOutcomes
-    ? "Recover only missing edits below. Report each input's base and head results, including order and caller effects. Verify base failures."
+    ? "Recover only missing edits below. Report each input's base and head results through callers, including order, defaults and failures."
     : "Not everything fits: the files under Not fully shown need their diff read before concluding.";
   const isPartial = (body: RenderedChanges) => body.omitted.length > 0 || body.partial.size > 0;
   // Full briefs use only space left after the diff, tests, callers and module evidence.
@@ -240,7 +254,7 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
     // Compare the endpoints of the three-dot diff, even when the target has moved.
     const start = candidates.length ? await git(top, ["merge-base", baseSha, headSha]).then(s => s.trim(), () => "") : "";
     const entry = start ? await sharedTestEntry(candidates.map(file => file.path),
-      { read: createReader(top, start), size: size(start) }, { read: reader, size: size(headSha) }).catch(() => "") : "";
+      { read: createReader(top, readBlob, start), size: size(start) }, { read: reader, size: size(headSha) }).catch(() => "") : "";
     const insert = (body: string, extra: string): string => extra ? body.replace("\n", () => "\n" + extra) : body;
     if (!partial) return Buffer.byteLength(text + entry) <= maxBytes ? insert(text, entry) : text;
     // Recover space from the reference caveat only when doing so buys evidence.
@@ -1304,12 +1318,11 @@ function usefulSymbol(name: string): boolean {
 }
 
 type Reader = (file: string) => Promise<string[] | undefined>;
-function createReader(top: string, headSha?: string): Reader {
+function createReader(top: string, readBlob: BlobRead, headSha?: string): Reader {
   const cache = new Map<string, Promise<string[] | undefined>>();
-  const blobs = headSha ? createBlobReader(top) : undefined;
   return (file) => {
     if (!cache.has(file)) {
-      cache.set(file, (blobs ? blobs(`${headSha}:${file}`) : fs.readFile(path.join(top, file), "utf8"))
+      cache.set(file, (headSha ? readBlob(`${headSha}:${file}`) : fs.readFile(path.join(top, file), "utf8"))
         .then((text) => text === undefined ? undefined : text.split(/\r?\n/), () => undefined));
     }
     return cache.get(file)!;
@@ -1318,12 +1331,11 @@ function createReader(top: string, headSha?: string): Reader {
 
 // One `git cat-file --batch` process serves every read; a process per file costs
 // more than the read itself in large repositories.
-function createBlobReader(top: string, sizeOnly = false): (spec: string) => Promise<string | undefined> {
+function createBlobReader(top: string, sizeOnly = false) {
+  let closed = false;
   let child: ChildProcess | undefined;
   let buffer: Buffer = Buffer.alloc(0);
   const pending: Array<(text: string | undefined) => void> = [];
-  const idle = (): void => { child?.unref(); (child?.stdout as { unref?: () => void } | null)?.unref?.(); (child?.stdin as { unref?: () => void } | null)?.unref?.(); };
-  const busy = (): void => { child?.ref(); (child?.stdout as { ref?: () => void } | null)?.ref?.(); (child?.stdin as { ref?: () => void } | null)?.ref?.(); };
   const drain = (): void => {
     while (pending.length) {
       const newline = buffer.indexOf(10);
@@ -1341,9 +1353,9 @@ function createBlobReader(top: string, sizeOnly = false): (spec: string) => Prom
       buffer = buffer.subarray(newline + 2 + size);
       pending.shift()!(header[1] === "blob" ? body.toString("utf8") : undefined);
     }
-    if (!pending.length) idle();
   };
-  return (spec) => new Promise((resolve) => {
+  const read: BlobRead = (spec) => new Promise((resolve) => {
+    if (closed || /[\n\r]/.test(spec)) { resolve(undefined); return; }
     if (!child) {
       child = spawn("git", ["-c", "core.quotePath=false", "cat-file", sizeOnly ? "--batch-check" : "--batch"], {
         cwd: top, stdio: ["pipe", "pipe", "ignore"],
@@ -1354,11 +1366,16 @@ function createBlobReader(top: string, sizeOnly = false): (spec: string) => Prom
       child.on("error", () => undefined);
       child.stdin!.on("error", () => undefined);
     }
-    if (/[\n\r]/.test(spec)) { resolve(undefined); return; }
-    busy();
     pending.push(resolve);
     child.stdin!.write(`${spec}\n`);
   });
+  const close = () => new Promise<void>(resolve => {
+    closed = true;
+    if (!child) return resolve();
+    child.once("close", () => resolve());
+    child.stdin!.end();
+  });
+  return { read, close };
 }
 
 interface Hit { file: string; line: number; text: string }
@@ -3202,6 +3219,7 @@ function briefTail(result: QaDraftResult, files: DiffFile[], usages: Map<string,
   if (truncated.length) unknown.push(`- Reference search was capped for: ${truncated.join(", ")}`);
   const kinds = new Map(files.map((file) => [file.path, file.kind]));
   const pairs = new Map(files.map(file => [file.path, file.kind === "source" ? file.blobPair : undefined]));
+  const previousPaths = new Map(files.filter(file => file.previousPath).map(file => [file.path, file.previousPath!]));
   const untracked = new Set(files.filter(file => file.status.startsWith("A?")).map(file => file.path));
   const order: Record<FileKind, number> = { source: 0, test: 1, config: 2, docs: 3, generated: 4, binary: 5 };
   return (omitted, partial = new Map(), questionLimit = 0, assertions = true) => {
@@ -3228,8 +3246,15 @@ function briefTail(result: QaDraftResult, files: DiffFile[], usages: Map<string,
     const missingUntracked = entries.filter(entry => untracked.has(entry.file));
     const representatives = new Map<number, number>();
     const missing: string[] = [];
+    let renamed = false;
     for (const entry of tracked) {
       if (!result.includeWorkingTree && partial.get(entry.file)?.headRanges) continue;
+      // A destination-only diff treats a rename as an addition and loses deletions.
+      const previous = previousPaths.get(entry.file);
+      if (previous) {
+        missing.push(previous);
+        renamed = true;
+      }
       const group = groupFor(entry.file);
       if (group && listed.includes(entry)) {
         if (representatives.has(group)) continue;
@@ -3242,7 +3267,10 @@ function briefTail(result: QaDraftResult, files: DiffFile[], usages: Map<string,
     // list of ungrouped omissions. Never suggest diffing an entire directory.
     const wide = groups.size > 0 && entries.length === listed.length
       && missing.every(file => safeText(file) === file);
+    const exact = wide || missing.length <= 8;
     const labels = listed.flatMap(entry => {
+      const previous = previousPaths.get(entry.file);
+      if (!exact && previous) return [`${entry.text} (from ${safeText(previous)})`];
       const group = groupFor(entry.file);
       if (wide && group) {
         const index = representatives.get(group)!;
@@ -3251,8 +3279,8 @@ function briefTail(result: QaDraftResult, files: DiffFile[], usages: Map<string,
       if (group) return [`${safeText(entry.file)}: group ${group}`];
       return wide && !partial.has(entry.file) && missing.includes(entry.file) ? [] : [entry.text];
     });
-    const paths = wide || missing.length <= 8 ? missing.map(quotePath).join(" ") : "<file>";
-    const command = `git diff ${range[0]}${result.includeWorkingTree ? "" : " -U1 --no-ext-diff --no-textconv"} -- ${paths}`;
+    const paths = exact ? missing.map(quotePath).join(" ") : renamed ? "<both paths for each rename, other missing paths>" : "<file>";
+    const command = `git diff ${range[0]}${renamed ? " --find-renames" : ""}${result.includeWorkingTree ? "" : " -U1 --no-ext-diff --no-textconv"} -- ${paths}`;
     const untrackedFile = missingUntracked.length === 1 ? `'${missingUntracked[0].file.replace(/'/g, "'\\''")}'` : "<untracked-file>";
     return [
       ...renderReviewQuestions(questions, questionLimit, assertions),
