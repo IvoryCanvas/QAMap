@@ -49,6 +49,26 @@ async function fixture(base, head, { untracked = false } = {}) {
   };
 }
 
+test("partial briefs group replicated edits only when both committed files match", async () => {
+  const base = {}, head = {};
+  const code = n => Array.from({ length: 100 }, (_, i) => `export const value${i} = ${i + n};`).join("\n") + "\n";
+  for (let i = 0; i < 12; i++) {
+    const path = `src/lib${String(i).padStart(2, "0")}/fields.ts`;
+    base[path] = code(i === 10 ? 1 : 0);
+    head[path] = code(i === 11 ? 3 : 2);
+  }
+  base["src/z[1].ts"] = code(4);
+  head["src/z[1].ts"] = code(5);
+  const committed = await (await fixture(base, head))(6000);
+  assert.match(committed, /Same group = identical base files and identical head files/);
+  assert.ok([...committed.matchAll(/^- src\/lib0\d\/fields.ts: group 1$/gm)].length >= 2);
+  assert.doesNotMatch(committed, /src\/lib1[01]\/fields.ts: group/);
+  assert.match(committed, /Check path-specific imports and callers separately/);
+  assert.match(committed, /Show them with: git diff .*':\(literal\)src\/z\[1\]\.ts'/);
+  const dirty = await (await fixture(base, head, { untracked: true }))(6000);
+  assert.doesNotMatch(dirty, /Same group|fields\.ts: group/);
+});
+
 test("a widely referenced class keeps its small source and test diff inside the default budget", async () => {
   const base = {
     "src/envelope.ts": "export class Envelope {\n  amount(value: number) {\n    return value;\n  }\n}\n",

@@ -52,7 +52,12 @@ test("native agent plugin manifests expose one shared QAMap skill", async () => 
   const guidance = readStep(skill);
   const authoring = "When asked to author tests, cover the intended change and a compatible case as well as any new regression.";
   assert.ok(guidance.includes(authoring));
-  assert.equal(readStep(claudeSkill), guidance.replace(authoring + " ", ""));
+  const comparing = "For cross-revision tests, the same file must load on both revisions. Start from one shared entry. Check every extra import and its dependencies on both revisions. Prefer an observable assertion through that entry over importing a new helper or rebuilding a loader. A missing import cannot prove a fix.";
+  assert.ok(guidance.endsWith(comparing));
+  assert.ok(guidance.includes("For every changed behavior, name an input and what the caller got before and gets now."));
+  assert.match(guidance, /Separate individual results from batch behavior and retries/);
+  assert.match(guidance, /Skip lines already shown unless they conflict or lack necessary context/);
+  assert.equal(readStep(claudeSkill), guidance.replace(authoring + " ", "").replace(" " + comparing, ""));
   assert.doesNotMatch(claudeSkill, /When asked to author tests/);
   assert.match(claudeSkill, /edits and automation are outside this plugin's scope/);
   const scopes = "Use base coordinates for deletions. For other lines, cite the selected head or the working tree when reviewing uncommitted changes.";

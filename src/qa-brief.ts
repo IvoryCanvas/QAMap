@@ -36,6 +36,7 @@ interface DiffHunk { header: string; oldStart: number; newStart: number; newCoun
 interface DiffFile {
   path: string;
   previousPath?: string;
+  blobPair?: string;
   status: string;
   added: number;
   deleted: number;
@@ -245,10 +246,27 @@ export async function buildQaBrief(result: QaDraftResult, options: QaBriefOption
     const compact = text.endsWith(referenceNotice + "\n") ? text.slice(0, -referenceNotice.length - 1) + shorter : text;
     const spare = maxBytes - Buffer.byteLength(compact);
     const hint = Buffer.byteLength(entry) <= spare ? entry : "";
-    const context = text.includes(partialNotice + "\n") ? outcomeContext(files, spare - Buffer.byteLength(hint)) : "";
+    const room = spare - Buffer.byteLength(hint);
+    const context = text.includes(partialNotice + "\n") ? outcomeContext(files, room) : "";
     if (Buffer.byteLength(text + hint + context) > maxBytes) text = compact;
     if (context) text = text.replace(partialNotice + "\n", () => partialNotice + "\n" + context);
-    return insert(text, hint);
+    const covered = insert(text, hint);
+    // Reuse caller locations in a partial brief without another global search.
+    const remaining = maxBytes - Buffer.byteLength(covered);
+    if (remaining < 160 || !context) return covered;
+    const external = new Map<string, SymbolUsage[]>();
+    let slots = 8;
+    for (const [file, entries] of usages) {
+      const selected: SymbolUsage[] = [];
+      for (const usage of entries) {
+        const caller = usage.callers.find(c => c.file !== file && !covered.includes(c.text.trim()));
+        if (caller) selected.push({ ...usage, callers: [caller], tests: [] });
+        if (caller && --slots === 0) break;
+      }
+      if (selected.length) external.set(file, selected);
+      if (!slots) break;
+    }
+    return covered + compactReferences(external, Math.min(remaining, 640));
   };
   const withCoverage = async (text: string, body: RenderedChanges): Promise<string> => {
     if (!headSha || !baseSha) return text;
@@ -353,11 +371,11 @@ function isTestPath(lower: string): boolean {
 async function collectDiff(top: string, range: string[], includeWorkingTree: boolean, read: Reader, scope = "", headSha?: string): Promise<DiffFile[]> {
   const limit = scope ? [`:(literal)${scope}`] : [];
   const common = ["diff", "--no-color", "--no-ext-diff", "--find-renames"];
-  const [nameStatus, numstat] = await Promise.all([
-    git(top, [...common, "--name-status", "-z", ...range, "--", ...limit]),
+  const [raw, numstat] = await Promise.all([
+    git(top, [...common, "--raw", "--no-abbrev", "-z", ...range, "--", ...limit]),
     git(top, [...common, "--numstat", "-z", ...range, "--", ...limit]),
   ]);
-  const files = parseNameStatus(nameStatus);
+  const files = parseRawChanges(raw, !includeWorkingTree);
   const counts = parseNumstat(numstat);
   for (const file of files) {
     const count = counts.get(file.path);
@@ -502,19 +520,24 @@ function preferSparseWholeContext(file: DiffFile, whole: DiffHunk, rawHead: stri
   return wholeBytes - wideBytes >= 1024 && wholeBytes >= wideBytes * 2;
 }
 
-function parseNameStatus(output: string): DiffFile[] {
+function parseRawChanges(output: string, committed: boolean): DiffFile[] {
   const parts = output.split("\0");
   const files: DiffFile[] = [];
   for (let index = 0; index < parts.length;) {
-    const status = parts[index++];
-    if (!status) continue;
+    const record = parts[index++];
+    if (!record) continue;
+    const status = record.slice(record.lastIndexOf(" ") + 1);
+    // The raw record includes both file modes and both full Git object IDs.
+    // Unstaged paths can share all-zero destination IDs without sharing content.
+    const blobPair = committed && /^:(?:100644|100755) (?:100644|100755) [a-f0-9]+ [a-f0-9]+ M$/.test(record)
+      ? record : undefined;
     const empty = { added: 0, deleted: 0, binary: false, kind: "config" as FileKind, hunks: { full: [], wide: [], normal: [], minimal: [] }, calls: [] as CalleeInfo[], relatedTests: [] as DiffFile["relatedTests"], history: [] as DiffFile["history"] };
     if (/^[RC]/.test(status)) {
       const previousPath = parts[index++], file = parts[index++];
       if (file) files.push({ path: file, previousPath, status, ...empty });
     } else {
       const file = parts[index++];
-      if (file) files.push({ path: file, status, ...empty });
+      if (file) files.push({ path: file, status, blobPair, ...empty });
     }
   }
   return files;
@@ -3119,6 +3142,7 @@ function briefTail(result: QaDraftResult, files: DiffFile[], usages: Map<string,
   const truncated = [...usages.values()].flat().filter((usage) => usage.truncated).map((usage) => usage.symbol);
   if (truncated.length) unknown.push(`- Reference search was capped for: ${truncated.join(", ")}`);
   const kinds = new Map(files.map((file) => [file.path, file.kind]));
+  const pairs = new Map(files.map(file => [file.path, file.kind === "source" ? file.blobPair : undefined]));
   const untracked = new Set(files.filter(file => file.status.startsWith("A?")).map(file => file.path));
   const order: Record<FileKind, number> = { source: 0, test: 1, config: 2, docs: 3, generated: 4, binary: 5 };
   return (omitted, partial = new Map(), questionLimit = 0, assertions = true) => {
@@ -3128,15 +3152,40 @@ function briefTail(result: QaDraftResult, files: DiffFile[], usages: Map<string,
       ...[...partial].map(([file, hidden]) => ({ file, text: `${safeText(file)}: ${hidden.removed} removed and ${hidden.added} added diff lines not shown` }))]
       .sort((a, b) => order[kinds.get(a.file) ?? "config"] - order[kinds.get(b.file) ?? "config"] || (a.file < b.file ? -1 : 1));
     const listed = entries.slice(0, 40);
+    // Group only omissions in the visible list. Identical edits do not imply
+    // identical consumers, dependency resolution, or runtime behavior.
+    const groups = new Map<string, number>();
+    const seen = new Set<string>();
+    for (const entry of listed) {
+      const pair = pairs.get(entry.file);
+      if (!pair || partial.has(entry.file)) continue;
+      if (seen.has(pair) && !groups.has(pair)) groups.set(pair, groups.size + 1);
+      seen.add(pair);
+    }
+    const groupFor = (file: string) => !partial.has(file) && groups.get(pairs.get(file) ?? "");
+    const labels = listed.map(entry => {
+      const group = groupFor(entry.file);
+      return group ? `${safeText(entry.file)}: group ${group}` : entry.text;
+    });
     const tracked = entries.filter(entry => !untracked.has(entry.file));
     const missingUntracked = entries.filter(entry => untracked.has(entry.file));
-    const sources = tracked.filter((entry) => kinds.get(entry.file) === "source").map((entry) => entry.file);
-    const command = `git diff ${range[0]} -- ${sources.length && sources.length <= 8 ? sources.map((file) => `'${file.replace(/'/g, "'\\''")}'`).join(" ") : "<file>"}`;
+    const shown = new Set<number>();
+    const sources = tracked.filter(entry => {
+      if (kinds.get(entry.file) !== "source") return false;
+      const group = groupFor(entry.file);
+      if (!group || !listed.includes(entry)) return true;
+      if (shown.has(group)) return false;
+      shown.add(group);
+      return true;
+    }).map(entry => entry.file);
+    const quotePath = (file: string) => `'${/^:|[*?\\\[]/.test(file) ? ":(literal)" : ""}${file.replace(/'/g, "'\\''")}'`;
+    const command = `git diff ${range[0]} -- ${sources.length && sources.length <= 8 ? sources.map(quotePath).join(" ") : "<file>"}`;
     const untrackedFile = missingUntracked.length === 1 ? `'${missingUntracked[0].file.replace(/'/g, "'\\''")}'` : "<untracked-file>";
     return [
       ...renderReviewQuestions(questions, questionLimit, assertions),
       ...(unknown.length ? ["== Unknowns ==", ...unknown, ""] : []),
-      ...(entries.length ? ["== Not fully shown (removed lines appear only in the diff) ==", ...listed.map((entry) => `- ${entry.text}`),
+      ...(entries.length ? ["== Not fully shown (removed lines appear only in the diff) ==", ...labels.map(label => `- ${label}`),
+        ...(groups.size ? ["Same group = identical base files and identical head files. Read edits once per group. Check path-specific imports and callers separately."] : []),
         ...(entries.length > listed.length ? [`- ${entries.length - listed.length} more files: ${summarizeFiles(entries.slice(listed.length).map((entry) => entry.file))}`] : []),
         ...(tracked.length ? [`- Show them with: ${safeText(command)}`] : []),
         ...(missingUntracked.length ? [

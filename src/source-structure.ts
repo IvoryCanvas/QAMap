@@ -125,9 +125,17 @@ function collectSourceStructureSyntax(source: ts.SourceFile): SourceStructure {
     if (ts.isIdentifier(node)) assignedNames.add(node.text);
     ts.forEachChild(node, assigned);
   };
-  // Collect write targets and possible import(parameter) owners during binding.
+  // Retain just the nodes that can contribute references, in traversal order.
+  // Resolve them after binding so later declarations still shadow earlier uses.
+  const known = new Set([...result.declarations.map((declaration) => declaration.name), ...result.imports.map((binding) => binding.local)]);
+  const candidates: Array<ts.Identifier | ts.CallExpression> = [];
   const loaders = new Set<ts.Node>();
   const bind = (node: ts.Node, parent: ts.Node): void => {
+    if (ts.isIdentifier(node)) {
+      if (known.has(node.text)) candidates.push(node);
+      return;
+    }
+    if (ts.isCallExpression(node)) candidates.push(node);
     const scope = isScope(node) ? node : parent;
     if (scope !== parent) scopes.set(scope, new Set());
     if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
@@ -153,7 +161,6 @@ function collectSourceStructureSyntax(source: ts.SourceFile): SourceStructure {
   };
   scopes.set(source, new Set());
   bind(source, source);
-  const known = new Set([...result.declarations.map((declaration) => declaration.name), ...result.imports.map((binding) => binding.local)]);
   const visible = (node: ts.Node, name: string): boolean => {
     // Only known names need scope checks. The AST already links their ancestors.
     for (let scope = node; scope !== source; scope = scope.parent) {
@@ -218,8 +225,8 @@ function collectSourceStructureSyntax(source: ts.SourceFile): SourceStructure {
     const declaration = result.declarations.find(entry => entry.name === name && entry.line === line(node));
     if (declaration && loads.length && loads.length <= 16) declaration.runtimeLoads = loads;
   }
-  const visit = (node: ts.Node): void => {
-    if (ts.isIdentifier(node) && known.has(node.text) && visible(node, node.text) && referencePosition(node)) {
+  for (const node of candidates) {
+    if (ts.isIdentifier(node) && visible(node, node.text) && referencePosition(node)) {
       const parent = node.parent;
       const member = ts.isPropertyAccessExpression(parent) && parent.expression === node ? nameOf(parent.name) : undefined;
       const args = ts.isCallExpression(parent) && parent.expression === node && !assignedNames.has(node.text)
@@ -251,9 +258,7 @@ function collectSourceStructureSyntax(source: ts.SourceFile): SourceStructure {
         result.gaps.push({ line: line(node), kind: "runtime-module-loading" });
       }
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(source);
+  }
   const diagnostics = (source as ts.SourceFile & { parseDiagnostics?: readonly ts.DiagnosticWithLocation[] }).parseDiagnostics ?? [];
   for (const diagnostic of diagnostics) result.gaps.push({ line: source.getLineAndCharacterOfPosition(diagnostic.start).line + 1, kind: "parse-error" });
   for (const field of ["declarations", "imports", "exports", "references", "tests", "routes"] as const) {

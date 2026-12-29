@@ -47,6 +47,11 @@ settings on every run. If the shell cannot apply them, stop.
    only unresolved differences. Expand for omissions, inconsistent evidence
    or unresolved risks. Reopen the full diff only when needed to resolve
    them.
+   For every changed behavior, name an input and what the caller got before
+   and gets now. Cover each original fix before new findings. Separate
+   individual results from batch behavior and retries. In the first
+   follow-up, group only missing edits, callers and test dependencies. Skip
+   lines already shown unless they conflict or lack necessary context.
 3. Look for bugs before planning tests. Before concluding:
    - Recover missing changes under "Not fully shown" with a scoped
      `git diff --no-ext-diff --no-textconv`.
