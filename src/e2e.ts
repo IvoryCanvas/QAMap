@@ -36,7 +36,7 @@ import {
   collectAddedDiffText,
   generateTestPlan,
 } from "./test-plan.js";
-import type { TestPlanChangedFile, TestPlanOptions, TestPlanResult } from "./test-plan.js";
+import type { TestPlanChangedFile, TestPlanComparison, TestPlanOptions, TestPlanResult } from "./test-plan.js";
 import type { DomainLanguageSummary, DomainScenarioSuggestion } from "./domain-language.js";
 import type { MatchedDomain } from "./domains.js";
 import type { MatchedCoreFlow } from "./flows.js";
@@ -550,11 +550,16 @@ export async function generateE2ePlan(rootInput: string, options: E2ePlanOptions
   const coreFlowRoot = testPlan.workspaceRoot ?? root;
   const coreFlowManifest = await loadCoreFlowManifest(coreFlowRoot);
   const coreFlowChangedFiles = toCoreFlowChangedFiles(testPlan.changedFiles, root, coreFlowRoot);
-  const matchableChangedFiles = await expandChangedFilesForMatching(coreFlowRoot, coreFlowChangedFiles);
-  const coreFlows = matchCoreFlows(coreFlowManifest, matchableChangedFiles);
   const domainManifest = await loadDomainManifest(coreFlowRoot);
-  const domains = matchDomains(domainManifest, matchableChangedFiles);
   const verificationManifest = await loadVerificationManifest(coreFlowRoot, { manifestPath: options.manifestPath });
+  // A package may have a much larger workspace. Only expand its changes against
+  // the workspace import graph when there are manifest entries to match.
+  const matchableChangedFiles = coreFlowManifest.flows.length || domainManifest.domains.length
+    || verificationManifest.domains.length || verificationManifest.flows.length
+    ? await expandChangedFilesForMatching(coreFlowRoot, coreFlowChangedFiles)
+    : coreFlowChangedFiles;
+  const coreFlows = matchCoreFlows(coreFlowManifest, matchableChangedFiles);
+  const domains = matchDomains(domainManifest, matchableChangedFiles);
   const verificationManifestMatches = matchVerificationManifest(verificationManifest, matchableChangedFiles);
   const addedDiffEvidence = await collectAddedDiffEvidence(root, {
     base: testPlan.base,
@@ -5227,7 +5232,7 @@ function executionProfileConfidence(
 
 export async function resolveE2eWorkspaceTargets(
   root: string,
-  testPlan: TestPlanResult,
+  testPlan: TestPlanComparison,
 ): Promise<E2eWorkspaceTarget[]> {
   const workspaceRoot = testPlan.workspaceRoot ?? root;
   if (path.resolve(root) !== path.resolve(workspaceRoot) || testPlan.changedFiles.length === 0) {
@@ -5347,7 +5352,7 @@ function workspaceTargetReason(packagePath: string, project: E2eProjectProfile, 
   return `${fileCount} map to ${packagePath}, which looks like a ${formatProjectType(project.type)} target.`;
 }
 
-function workspaceTargetCommand(packagePath: string, testPlan: TestPlanResult): string {
+function workspaceTargetCommand(packagePath: string, testPlan: TestPlanComparison): string {
   const args = [
     "qamap",
     "e2e",

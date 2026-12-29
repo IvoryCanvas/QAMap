@@ -192,3 +192,23 @@ test("explicit Node module specifiers retain import and reexport evidence withou
   }
   assert.ok(parse("import value from 'https://example.test/a.js';").gaps.some(gap => gap.kind === "unsupported-module"));
 });
+
+test("direct import parameters retain their positions while nested and mutated uses stay unresolved", () => {
+  const text = [
+    "export function load(first, second) { return [import(second), import(first)]; }",
+    "export const lazy = name => import(name);",
+    "export const nested = path => () => import(path);",
+    "export function changed(spec) { spec = other; return import(spec); }",
+    "export function mixed(id) { consume(id); return import(id); }",
+    "export function dynamic(path) { eval(code); return import(path); }",
+  ].join("\n");
+  const result = parse(text);
+  assert.deepEqual(result.declarations.map(entry => entry.runtimeLoads), [
+    [{ line: 1, parameter: 0 }, { line: 1, parameter: 1 }],
+    [{ line: 2, parameter: 0 }],
+    undefined, undefined, undefined, undefined,
+  ]);
+  assert.equal(result.gaps.filter(gap => gap.kind === "runtime-module-loading").length, 7);
+  const source = ts.createSourceFile("/src/operation.ts", text, ts.ScriptTarget.Latest, true);
+  assert.deepEqual(collectSourceStructure("src/operation.ts", source), result);
+});

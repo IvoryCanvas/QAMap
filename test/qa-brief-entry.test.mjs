@@ -58,6 +58,44 @@ test("both snapshots must expose a local function and have direct value imports 
     snapshot(Object.fromEntries(unsafe.map(file => [file, "export function adjust() {}"])))), "");
 });
 
+test("only confirmed new callable export names appear in the warning", async () => {
+  const source = text => snapshot({ "x.ts": text });
+  const base = source("export const existing = 1; export function adjust() {}");
+  const head = source(`
+    const local = () => 1;
+    export { local as helper };
+    export const existing = () => 2;
+    export function added() {}
+    export function adjust() { return local(); }
+  `);
+  const entry = await sharedTestEntry(["x.ts"], base, head);
+  assert.match(entry, /import \{ adjust \} from '\.\/x.ts'\nHead only: helper, added\. Test via shared export\.\n$/);
+  assert.doesNotMatch(entry, /existing|local/);
+  const unknown = snapshot({ "x.ts": "export * from './more.ts'; export function adjust() {}", "more.ts": "export function helper() {}" });
+  assert.doesNotMatch(await sharedTestEntry(["x.ts"], unknown, head), /Head only/);
+});
+
+test("named dependency imports require direct value exports on each revision", async () => {
+  const files = (n, dependency) => snapshot({
+    "x.ts": `import { type Input, value as scale } from './dep.ts';
+      export function adjust(n: Input) { return n * scale + ${n}; }`,
+    "dep.ts": dependency,
+  });
+  const base = files(1, "const factor = 2; export { factor as value };");
+  const head = files(2, "export const value = 3;");
+  assert.match(await sharedTestEntry(["x.ts"], base, head), /import \{ adjust \}/);
+  for (const dependency of [
+    "export const scale = 1;", "export type value = number;", "export declare const value: number;",
+    "const value = 1; export type { value };", "export { value } from './missing.ts';",
+    "export const value = ;", "export const value = 1;" + " ".repeat(128 * 1024),
+  ]) {
+    const invalid = files(3, dependency);
+    for (const pair of [[base, invalid], [invalid, head]]) {
+      assert.equal(await sharedTestEntry(["x.ts"], ...pair), "", dependency.slice(0, 50));
+    }
+  }
+});
+
 test("a failed blob lookup does not hide another module's shared export", async () => {
   const files = n => ({
     ...snapshot({ "good.js": `export function adjust() { return ${n}; }` }),
@@ -93,8 +131,56 @@ test("an omitted source retains a shared function without suggesting a new helpe
   assert.ok(Buffer.byteLength(output) <= 8000);
   assert.match(output, /Base \+ head \(static, repo root\): import \{ adjust \} from '\.\/compute.ts'/);
   assert.doesNotMatch(output, /Base \+ head .*addedHelper/);
+  assert.match(output, /Head only: addedHelper\. Test via shared export\./);
   assert.match(output, /expect\(adjust\(1\)\).toBe\(2\)/);
   assert.match(output, /== Not fully shown/);
   assert.match(output, /git diff main\.\.\.HEAD/);
   assert.doesNotMatch(await buildQaBrief(await draft({ includeWorkingTree: true })), /Base \+ head/);
+});
+
+test("a dependency's default export must have a value on both revisions", async () => {
+  const files = (n, source) => snapshot({
+    "index.ts": "import scale from './scale.ts'; export const amount = n => scale(n) + " + n + ";",
+    "scale.ts": source,
+  });
+  const base = files(0, "export default function scale(n) { return 2 * n }");
+  for (const source of ["export default n => n * 3;", "const scale = n => n * 2; export default scale;"]) {
+    assert.match(await sharedTestEntry(["index.ts"], base, files(1, source)), /import \{ amount \}/);
+  }
+  for (const source of ["export default interface Scale {}", "export default function scale(n: number): number;", "export const scale = n => n;"]) {
+    assert.equal(await sharedTestEntry(["index.ts"], base, files(1, source)), "");
+  }
+});
+
+test("a named default declaration exposes its local name only with an explicit named export", async () => {
+  for (const declaration of ["function Scale(n) { return n; }", "class Scale {}"]) {
+    const files = (n, extra) => snapshot({
+      "index.ts": `import { factor } from './scale.ts'; export function adjust() { return [factor, ${n}]; }`,
+      "scale.ts": `export default ${declaration} ${extra}`,
+    });
+    const named = "export { Scale as factor };";
+    const base = files(0, named);
+    assert.match(await sharedTestEntry(["index.ts"], base, files(1, named)), /import \{ adjust \}/);
+    assert.equal(await sharedTestEntry(["index.ts"], base, files(1, "")), "");
+  }
+});
+
+test("a helper removed only on the target branch is still present at the start of the PR diff", async t => {
+  const fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), "qamap-fork-"));
+  t.after(() => fs.rm(fixtureRoot, { recursive: true, force: true }));
+  for (const dir of ["base", "target", "head"]) {
+    await fs.mkdir(path.join(fixtureRoot, dir));
+    const helper = dir === "target" ? "" : "export function scale(n) { return n * 2; }\n";
+    await fs.writeFile(path.join(fixtureRoot, dir, "amount.ts"),
+      helper + `export function amount(n) { return ${dir === "head" ? "scale(n)" : "n"}; }\n`);
+  }
+  const { repositoryRoot, cleanup } = await materializeFixtureRepo({
+    fixtureRoot, baseCommits: [{ dir: "target", message: "remove scale" }],
+    commits: [{ dir: "head", message: "use scale" }],
+  });
+  t.after(cleanup);
+  const draft = await generateQaDraft(repositoryRoot, { base: "main", head: "HEAD" });
+  const brief = await buildQaBrief(draft, { maxBytes: 8000 });
+  assert.match(brief, /Base \+ head .*import \{ amount \}/);
+  assert.doesNotMatch(brief, /Head only: scale/);
 });

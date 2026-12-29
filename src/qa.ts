@@ -54,7 +54,7 @@ import type { ChangedTestContract } from "./test-evidence.js";
 import {
   buildWorkspaceScriptCommand,
   collectAddedDiffEvidence,
-  generateTestPlan,
+  collectTestPlanComparison,
 } from "./test-plan.js";
 import type { AddedDiffEvidence } from "./test-plan.js";
 import { parsePythonValidationCommand } from "./validation-command.js";
@@ -318,7 +318,7 @@ async function generateQaDraftWithIndex(rootInput: string, options: QaDraftOptio
   let detectedScope: QaAnalysisScope | undefined;
 
   if (automaticWorkspaceScope && !e2eOptions.workspaceRoot) {
-    const preflight = await generateTestPlan(root, e2eOptions);
+    const preflight = await collectTestPlanComparison(root, e2eOptions);
     const workspaceTargets = await resolveE2eWorkspaceTargets(root, preflight);
     const candidates = workspaceTargets.map(qaScopeCandidate);
     const selected = selectAutomaticWorkspaceTarget(workspaceTargets, preflight.changedFiles.map((file) => file.path));

@@ -41,6 +41,16 @@ asking. Respect a refusal or a request for independent review.
    For parallel implementations, check only unresolved differences. Expand
    for omissions, inconsistent evidence or unresolved risks. Reopen the full
    diff only when needed to resolve them.
+   For every changed behavior, name an input and what the caller got before
+   and gets now. Cover each original fix before new findings. Separate
+   individual results from batch behavior and retries. In the first
+   follow-up, group only missing edits, callers and test dependencies. Skip
+   lines already shown unless they conflict or lack necessary context. For
+   cross-revision tests, the same file must load on both revisions. Start
+   from one shared entry. Check every extra import and its dependencies on
+   both revisions. Prefer an observable assertion through that entry over
+   importing a new helper or rebuilding a loader. A missing import cannot
+   prove a fix.
 3. Look for bugs before planning tests. Before concluding:
    - Recover missing changes under "Not fully shown" with a scoped `git diff`.
      Reading a file at HEAD cannot show removed lines.
@@ -88,8 +98,8 @@ the host's policy. For an execution-only request, start at step 3.
 2. Follow the repository's existing framework, test location and fixture
    conventions. Add or update the smallest set of tests that exercises the
    supported change or regression. Keep unrelated code out of the patch.
-   When comparing revisions, verify that imports resolve on both. Use separate
-   named tests for an intended change and any newly introduced regression.
+   When comparing revisions, use separate named tests for an intended change
+   and any newly introduced regression.
    Report a failure to load the test separately from a failed assertion.
 3. Run project tests only when the user asks for execution or has already
    authorized it for the task. Use the narrowest established repository command

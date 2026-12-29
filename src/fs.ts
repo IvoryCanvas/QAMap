@@ -184,6 +184,19 @@ export async function collectProjectFilePaths(root: string, maxFiles: number): P
 async function walkProjectFiles(root: string, maxFiles: number, withContents: boolean): Promise<ProjectFile[]> {
   const files: ProjectFile[] = [];
   const normalizedRoot = path.resolve(root);
+  // Assign the sorted prefix before loading content. Limit outstanding file
+  // operations, and never issue a read past the caller's file cap.
+  let loaded = 0;
+  async function loadBatch(): Promise<void> {
+    const batch = files.slice(loaded);
+    await Promise.all(batch.map(async (file) => {
+      file.size = (await fs.stat(file.absolutePath)).size;
+      if (shouldReadTextFile(file.path, file.size)) {
+        file.text = await fs.readFile(file.absolutePath, "utf8");
+      }
+    }));
+    loaded = files.length;
+  }
 
   async function walk(directory: string): Promise<void> {
     if (files.length >= maxFiles) {
@@ -220,27 +233,13 @@ async function walkProjectFiles(root: string, maxFiles: number, withContents: bo
         continue;
       }
 
-      if (!withContents) {
-        files.push({ path: relativePath, absolutePath, size: 0 });
-        continue;
-      }
-
-      const stat = await fs.stat(absolutePath);
-      const file: ProjectFile = {
-        path: relativePath,
-        absolutePath,
-        size: stat.size,
-      };
-
-      if (shouldReadTextFile(relativePath, stat.size)) {
-        file.text = await fs.readFile(absolutePath, "utf8");
-      }
-
-      files.push(file);
+      files.push({ path: relativePath, absolutePath, size: 0 });
+      if (withContents && files.length - loaded === 16) await loadBatch();
     }
   }
 
   await walk(normalizedRoot);
+  if (withContents && loaded < files.length) await loadBatch();
   return files;
 }
 

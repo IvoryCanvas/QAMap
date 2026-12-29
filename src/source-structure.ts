@@ -46,9 +46,9 @@ export const safeRuntimeModule = (value: string): boolean => safeModule(value)
   && /^\.\.?\//.test(value) && /\.[cm]?[jt]sx?$/.test(value);
 
 // Parse syntax only. No compiler configuration, imports, or application code is executed.
-export function collectSourceStructure(file: string, text: string): SourceStructure {
+export function collectSourceStructure(file: string, input: string | ts.SourceFile): SourceStructure {
   try {
-    return collectSourceStructureSyntax(file, text);
+    return collectSourceStructureSyntax(typeof input === "string" ? ts.createSourceFile(file, input, ts.ScriptTarget.Latest, true) : input);
   } catch {
     return { declarations: [], imports: [], exports: [], references: [], tests: [], routes: [], gaps: [
       { line: 1, kind: "parse-error" },
@@ -57,8 +57,7 @@ export function collectSourceStructure(file: string, text: string): SourceStruct
   }
 }
 
-function collectSourceStructureSyntax(file: string, text: string): SourceStructure {
-  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+function collectSourceStructureSyntax(source: ts.SourceFile): SourceStructure {
   const result: SourceStructure = { declarations: [], imports: [], exports: [], references: [], tests: [], routes: [], gaps: [] };
   const owners = new Map<ts.Node, string>();
   const line = (node: ts.Node): number => source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
@@ -114,8 +113,6 @@ function collectSourceStructureSyntax(file: string, text: string): SourceStructu
 
   // Lexical scopes prevent an imported name from matching a parameter or local shadow.
   const scopes = new Map<ts.Node, Set<string>>();
-  const scopeFor = new Map<ts.Node, ts.Node>();
-  const parentScope = new Map<ts.Node, ts.Node>();
   const isScope = (node: ts.Node): boolean => ts.isSourceFile(node) || ts.isBlock(node) || ts.isFunctionLike(node)
     || ts.isClassExpression(node) || ts.isCatchClause(node) || ts.isForStatement(node) || ts.isForOfStatement(node)
     || ts.isForInStatement(node) || ts.isCaseBlock(node);
@@ -123,14 +120,38 @@ function collectSourceStructureSyntax(file: string, text: string): SourceStructu
     if (ts.isIdentifier(name)) scopes.get(scope)?.add(name.text);
     else for (const element of name.elements) if (ts.isBindingElement(element)) bindName(element.name, scope);
   };
+  const assignedNames = new Set<string>();
+  const assigned = (node: ts.Node): void => {
+    if (ts.isIdentifier(node)) assignedNames.add(node.text);
+    ts.forEachChild(node, assigned);
+  };
+  // Retain just the nodes that can contribute references, in traversal order.
+  // Resolve them after binding so later declarations still shadow earlier uses.
+  const known = new Set([...result.declarations.map((declaration) => declaration.name), ...result.imports.map((binding) => binding.local)]);
+  const candidates: Array<ts.Identifier | ts.CallExpression> = [];
+  const loaders = new Set<ts.Node>();
   const bind = (node: ts.Node, parent: ts.Node): void => {
+    if (ts.isIdentifier(node)) {
+      if (known.has(node.text)) candidates.push(node);
+      return;
+    }
+    if (ts.isCallExpression(node)) candidates.push(node);
     const scope = isScope(node) ? node : parent;
-    if (scope !== parent) { scopes.set(scope, new Set()); parentScope.set(scope, parent); }
-    scopeFor.set(node, scope);
+    if (scope !== parent) scopes.set(scope, new Set());
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
+      && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) assigned(node.left);
+    if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+      && [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(node.operator)) assigned(node.operand);
+    if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) assigned(node.initializer);
+    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword
+      && node.arguments.length === 1 && ts.isIdentifier(node.arguments[0])) {
+      const fn = ts.findAncestor(node, ts.isFunctionLike);
+      if (fn) loaders.add(fn);
+    }
     if (ts.isVariableDeclaration(node)) {
       let target = scope;
       if (ts.isVariableDeclarationList(node.parent) && !(node.parent.flags & ts.NodeFlags.BlockScoped)) {
-        while (!ts.isSourceFile(target) && !ts.isFunctionLike(target)) target = parentScope.get(target) ?? source;
+        while (!ts.isSourceFile(target) && !ts.isFunctionLike(target)) target = target.parent;
       }
       bindName(node.name, target);
     } else if (ts.isParameter(node) || ts.isBindingElement(node)) bindName(node.name, scope);
@@ -140,12 +161,10 @@ function collectSourceStructureSyntax(file: string, text: string): SourceStructu
   };
   scopes.set(source, new Set());
   bind(source, source);
-  const known = new Set([...result.declarations.map((declaration) => declaration.name), ...result.imports.map((binding) => binding.local)]);
   const visible = (node: ts.Node, name: string): boolean => {
-    let scope = scopeFor.get(node) ?? source;
-    while (scope !== source) {
+    // Only known names need scope checks. The AST already links their ancestors.
+    for (let scope = node; scope !== source; scope = scope.parent) {
       if (scopes.get(scope)?.has(name)) return false;
-      scope = parentScope.get(scope) ?? source;
     }
     return true;
   };
@@ -167,26 +186,12 @@ function collectSourceStructureSyntax(file: string, text: string): SourceStructu
     return true;
   };
   const registrationHandlers = new Set<ts.Identifier>();
-  const assignedNames = new Set<string>();
-  const assigned = (node: ts.Node): void => {
-    if (ts.isIdentifier(node)) assignedNames.add(node.text);
-    ts.forEachChild(node, assigned);
-  };
-  const mutations = (node: ts.Node): void => {
-    if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
-      && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) assigned(node.left);
-    if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
-      && [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(node.operator)) assigned(node.operand);
-    if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) assigned(node.initializer);
-    ts.forEachChild(node, mutations);
-  };
-  mutations(source);
   // Only an unchanged plain parameter used directly by import() can carry a literal call argument.
   for (const [node, name] of owners) {
     const fn = ts.isFunctionDeclaration(node) ? node
       : ts.isVariableDeclaration(node) && node.initializer
         && (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer)) ? node.initializer : undefined;
-    if (!fn?.body || assignedNames.has(name) || fn.parameters.length > 16) continue;
+    if (!fn?.body || !loaders.has(fn) || assignedNames.has(name) || fn.parameters.length > 16) continue;
     let dynamicScope = false;
     const checkScope = (child: ts.Node): void => {
       if (ts.isWithStatement(child) || ts.isCallExpression(child) && ts.isIdentifier(child.expression) && child.expression.text === "eval") dynamicScope = true;
@@ -220,8 +225,8 @@ function collectSourceStructureSyntax(file: string, text: string): SourceStructu
     const declaration = result.declarations.find(entry => entry.name === name && entry.line === line(node));
     if (declaration && loads.length && loads.length <= 16) declaration.runtimeLoads = loads;
   }
-  const visit = (node: ts.Node): void => {
-    if (ts.isIdentifier(node) && known.has(node.text) && visible(node, node.text) && referencePosition(node)) {
+  for (const node of candidates) {
+    if (ts.isIdentifier(node) && visible(node, node.text) && referencePosition(node)) {
       const parent = node.parent;
       const member = ts.isPropertyAccessExpression(parent) && parent.expression === node ? nameOf(parent.name) : undefined;
       const args = ts.isCallExpression(parent) && parent.expression === node && !assignedNames.has(node.text)
@@ -253,9 +258,7 @@ function collectSourceStructureSyntax(file: string, text: string): SourceStructu
         result.gaps.push({ line: line(node), kind: "runtime-module-loading" });
       }
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(source);
+  }
   const diagnostics = (source as ts.SourceFile & { parseDiagnostics?: readonly ts.DiagnosticWithLocation[] }).parseDiagnostics ?? [];
   for (const diagnostic of diagnostics) result.gaps.push({ line: source.getLineAndCharacterOfPosition(diagnostic.start).line + 1, kind: "parse-error" });
   for (const field of ["declarations", "imports", "exports", "references", "tests", "routes"] as const) {
