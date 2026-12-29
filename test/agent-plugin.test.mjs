@@ -54,8 +54,9 @@ test("native agent plugin manifests expose one shared QAMap skill", async () => 
   assert.ok(guidance.includes(authoring));
   const comparing = "For cross-revision tests, the same file must load on both revisions. Start from one shared entry. Check every extra import and its dependencies on both revisions. Prefer an observable assertion through that entry over importing a new helper or rebuilding a loader. A missing import cannot prove a fix.";
   assert.ok(guidance.endsWith(comparing));
-  assert.ok(guidance.includes("For every changed behavior, name an input and what the caller got before and gets now."));
-  assert.match(guidance, /Separate individual results from batch behavior and retries/);
+  assert.match(guidance, /one input, the base cause and visible result, then the head result/);
+  assert.match(guidance, /first failure, retries, retained items and final user impact on both revisions/);
+  assert.match(guidance, /Distinguish public behavior from internal handling\. Separate new regressions/);
   assert.match(guidance, /Skip lines already shown, even in partial files/);
   assert.equal(readStep(claudeSkill), guidance.replace(authoring + " ", "").replace(" " + comparing, ""));
   assert.doesNotMatch(claudeSkill, /When asked to author tests/);
@@ -63,7 +64,7 @@ test("native agent plugin manifests expose one shared QAMap skill", async () => 
   const scopes = "Use base coordinates for deletions. For other lines, cite the selected head or the working tree when reviewing uncommitted changes.";
   for (const text of [skill, claudeSkill]) assert.ok(text.replace(/\s+/g, " ").includes(scopes));
   assert.match(guidance, /Reuse exact HEAD lines for citations/);
-  assert.match(guidance, /Trace that same input through base guards in evaluation order/);
+  assert.match(guidance, /Trace the same input through guards in order, including defaults/);
   assert.match(guidance, /git diff -U1 on exact paths/);
   assert.match(guidance, /caller lines and unresolved imports in one shell command/);
   assert.match(guidance, /even in partial files/);

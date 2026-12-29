@@ -20,7 +20,7 @@ test("a comparison favors one direct named import with only type dependencies", 
     "a.mjs": `import { scale } from './scale.mjs'; export function count() { return scale(${value}); }`,
     "scale.mjs": "export const scale = n => 2 * n;",
     "b.ts": `import type { Input } from "unavailable";
-      import { type Output } from "./model";
+      import type { Output } from "./model";
       const local = (n: Input): Output => n + ${value};
       export { local as adjust };`,
   });
@@ -28,6 +28,18 @@ test("a comparison favors one direct named import with only type dependencies", 
   assert.match(entry, /import \{ adjust \} from '\.\/b\.ts'/);
   assert.doesNotMatch(entry, /count|local|unavailable/);
   assert.match(await sharedTestEntry(["a.mjs"], files(1), files(2)), /import \{ count \} from '\.\/a\.mjs'/);
+});
+
+test("inline type specifiers still need a runtime module on both revisions", async () => {
+  for (const verb of ["import", "export"]) {
+    const source = n => ({ "entry.ts": `${verb} { type Input } from './types.ts'; export function value() { return ${n}; }` });
+    const valid = n => snapshot({ ...source(n), "types.ts": "export type Input = number;" });
+    const missing = snapshot(source(0));
+    const hint = (...pair) => sharedTestEntry(["entry.ts"], ...pair);
+    assert.match(await hint(valid(1), valid(2)), /import \{ value \}/);
+    assert.equal(await hint(valid(1), missing), "");
+    assert.equal(await hint(missing, valid(2)), "");
+  }
 });
 
 test("both snapshots must expose a local function and have direct value imports available", async () => {

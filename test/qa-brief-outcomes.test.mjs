@@ -106,6 +106,7 @@ const attempts = [
 test("a caller's immediate fallback and replacement retry gates take priority as a complete comparison", () => {
   const sample = file([" async function save(records) {", ...caller, ...attempts, " }"]);
   const note = outcomeContext([sample], 800);
+  assert.match(note, /Does the caller retry or return immediately\? What reaches the user after the last attempt\?/);
   assert.match(note, /src\/buffer\.mjs\)\n-10\|const receipt = await store.save\(records\);\n-11\|if \(!receipt\) return 'échec';/);
   assert.match(note, /\+14\|let queue = records;\n\+15\|for \(let retry = 1; retry <= limit; retry\+\+\) \{\n\+16\|if \(expired\(\)\) return null;/);
   assert.match(note, /\+17\|const rejected = await store.save\(queue\);\n\+18\|if \(!rejected.length \|\| offline\) return saved;\n\+19\|queue = rejected;/);

@@ -35,15 +35,16 @@ asking. Respect a refusal or a request for independent review.
    identical groups read one diff and check path-specific callers separately.
    Prefer git grep -n -E and short ranges. Expand only for a specific gap,
    conflict or regression risk. Reopen the full diff only when needed. Stop
-   reading once behavior, impact and test imports are supported. For every
-   changed behavior, name an input and what the caller got before and gets now.
-   Trace that same input through base guards in evaluation order. An added test
-   alone cannot establish a prior failure. Separate individual results from
-   batch behavior and retries. Explain the original failure path before new
+   reading once behavior, impact and test imports are supported. For each
+   change, report one input, the base cause and visible result, then the head
+   result. Trace the same input through guards in order, including defaults.
+   An added test alone cannot establish a prior failure. For batches, compare
+   first failure, retries, retained items and final user impact on both
+   revisions. Distinguish public behavior from internal handling. Separate new
    regressions. When asked to author tests, cover the intended change and a
-   compatible case as well as any new regression. For cross-revision tests, the
-   same file must load on both revisions. Start from one shared entry. Check
-   every extra import and its dependencies on both revisions. Prefer an
+   compatible case as well as any new regression. For cross-revision tests,
+   the same file must load on both revisions. Start from one shared entry.
+   Check every extra import and its dependencies on both revisions. Prefer an
    observable assertion through that entry over importing a new helper or
    rebuilding a loader. A missing import cannot prove a fix.
 3. Look for bugs before planning tests. Before concluding:
