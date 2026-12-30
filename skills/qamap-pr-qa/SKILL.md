@@ -42,11 +42,17 @@ asking. Respect a refusal or a request for independent review.
    first failure, retries, retained items and final user impact on both
    revisions. Distinguish public behavior from internal handling. Separate new
    regressions. When asked to author tests, cover the intended change and a
-   compatible case as well as any new regression. For cross-revision tests,
-   the same file must load on both revisions. Start from one shared entry.
-   Check every extra import and its dependencies on both revisions. Prefer an
-   observable assertion through that entry over importing a new helper or
-   rebuilding a loader. A missing import cannot prove a fix.
+   compatible case as well as any new regression.
+   For cross-revision tests, the same file must load on both revisions.
+   Prefer an observable assertion through one shared entry over importing a
+   new helper or rebuilding a loader. Check every extra import and its
+   direct dependencies on both revisions. Reuse static evidence. Batch
+   unresolved paths with the caller check in one Git read across both sides.
+   For a working-tree review, include relevant untracked files instead of
+   relying on HEAD. Follow deeper imports only for a concrete loading or
+   behavior risk. Use available host tools. Guard any uncertain helper in
+   the same command with a Git fallback. Do not try interpreter aliases or
+   install tools. A missing import cannot prove a fix.
    If a fix prevents an exception, assert that the affected call succeeds
    inside the framework's no-throw or resolution check, then verify the
    returned value or effect. Keep setup outside. For example, use
