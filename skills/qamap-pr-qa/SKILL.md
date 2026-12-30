@@ -47,6 +47,12 @@ asking. Respect a refusal or a request for independent review.
    Check every extra import and its dependencies on both revisions. Prefer an
    observable assertion through that entry over importing a new helper or
    rebuilding a loader. A missing import cannot prove a fix.
+   If a fix prevents an exception, assert that the affected call succeeds
+   inside the framework's no-throw or resolution check, then verify the
+   returned value or effect. Keep setup outside. For example, use
+   assert.doesNotThrow(() => { result = call(input); }) before asserting
+   result. For expected errors check the specific error or rejection. Keep a
+   separate passing control.
 3. Look for bugs before planning tests. Before concluding:
    - Recover missing changes under "Not fully shown" with a scoped `git diff`.
      Reading a file at HEAD cannot show removed lines.
