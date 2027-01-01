@@ -29,14 +29,23 @@ function exportsOf(source: ts.SourceFile) {
   const names = new Map<string, string>();
   const values = new Set<string>();
   let uncertain = false;
+  let ambiguous = false;
+  const forwarded = new Set<string>();
+  const expose = (name: string, binding: string) => {
+    if (names.has(name)) ambiguous = true;
+    names.set(name, binding);
+  };
   for (const statement of source.statements) {
     if (ts.isExportDeclaration(statement)) {
       if (statement.isTypeOnly) continue;
       if (statement.moduleSpecifier || !statement.exportClause || !ts.isNamedExports(statement.exportClause)) {
         uncertain = true;
+        if (statement.exportClause && ts.isNamedExports(statement.exportClause)) {
+          for (const item of statement.exportClause.elements) if (!item.isTypeOnly) forwarded.add(item.name.text);
+        }
       } else {
         for (const item of statement.exportClause.elements) {
-          if (!item.isTypeOnly) names.set(item.name.text, (item.propertyName ?? item.name).text);
+          if (!item.isTypeOnly) expose(item.name.text, (item.propertyName ?? item.name).text);
         }
       }
       continue;
@@ -59,8 +68,9 @@ function exportsOf(source: ts.SourceFile) {
     }
     const exported = modifiers?.some(token => token.kind === ts.SyntaxKind.ExportKeyword);
     const add = (name: string, fn?: ts.Node) => {
+      if (local.has(name)) ambiguous = true;
       local.set(name, fn?.getText(source));
-      if (exported) names.set(name, name);
+      if (exported) expose(name, name);
     };
     if (ts.isFunctionDeclaration(statement)) {
       if (statement.name && statement.body) add(statement.name.text, statement);
@@ -76,6 +86,11 @@ function exportsOf(source: ts.SourceFile) {
     } else if (exported && (ts.isEnumDeclaration(statement) || ts.isModuleDeclaration(statement))) uncertain = true;
   }
   const functions = new Map<string, string>();
+  // Conflicting declarations invalidate the module, even for a different import.
+  if (ambiguous || [...forwarded].some(name => names.has(name))) {
+    values.clear();
+    return { functions, values, names, uncertain: true };
+  }
   for (const [name, binding] of names) {
     if (local.has(binding)) values.add(name);
     const declaration = local.get(binding);
@@ -156,7 +171,11 @@ function inspector(snapshot: Snapshot) {
       // Unlike a type-only clause, the module still has to resolve.
       if (!ts.isStringLiteral(statement.moduleSpecifier)) return;
       const spec = statement.moduleSpecifier.text;
-      if (spec.startsWith("node:") && isBuiltin(spec)) continue;
+      if (spec.startsWith("node:") && isBuiltin(spec)) {
+        // The built-in list proves the module exists, not its named bindings.
+        if (required.some(name => name !== "default")) return;
+        continue;
+      }
       // Deliberately avoid guessing extensions, package exports or build aliases.
       if (!/^\.{1,2}\//.test(spec) || !sourcePath.test(spec)) return;
       const target = path.posix.join(path.posix.dirname(file), spec);
@@ -194,8 +213,15 @@ function inspector(snapshot: Snapshot) {
   };
 }
 
-export async function sharedTestEntry(files: string[], base: Snapshot, head: Snapshot): Promise<string> {
-  let best: { cost: number; text: string } | undefined;
+// The budget only controls optional details. Callers still decide whether
+// the primary import fits, and by default get the original single entry.
+export async function sharedTestEntry(
+  files: string[], base: Snapshot, head: Snapshot, budget = 0,
+  reserve?: (available: number) => number,
+): Promise<string> {
+  let best: { cost: number; text: string; file: string } | undefined;
+  const others: { file: string; name: string; cost: number }[] = [];
+  const prefix = "Also on both (static, direct imports): ";
   let bridge: PackageEdge | undefined;
   const inspectHead = inspector(head), inspectBase = inspector(base);
   // Alias evidence must not exhaust the bounded dependency cache before
@@ -213,7 +239,14 @@ export async function sharedTestEntry(files: string[], base: Snapshot, head: Sna
   };
   const candidates = files.filter(file => sourcePath.test(file) && !file.startsWith("../")
     && path.posix.normalize(file) === file && !path.posix.isAbsolute(file));
+  const includeOthers = candidates.length > 1 && budget > prefix.length;
+  let extraInspections = 0;
   for (const file of candidates.slice(0, 24)) {
+    // Once the minimum cost is known, bound any extra inspections.
+    if (best?.cost === 0) {
+      if (!includeOthers || budget <= Buffer.byteLength(best.text) + prefix.length || extraInspections >= 4) break;
+      extraInspections++;
+    }
     const pair = await inspectPair(file, deferred);
     if (!pair) continue;
     const { before, after } = pair;
@@ -229,12 +262,25 @@ export async function sharedTestEntry(files: string[], base: Snapshot, head: Sna
           list += (list ? ", " : "") + key;
         }
         const caution = list ? `\nHead only: ${list}. Test via shared export.` : " // Check other imports on both";
-        best = { cost, text: `Base + head (static, repo root): import { ${name} } from './${file}'${caution}\n` };
+        best = { cost, file, text: `Base + head (static, repo root): import { ${name} } from './${file}'${caution}\n` };
       }
-      if (!cost) return best.text;
+      if (includeOthers && !before.uncertain && !after.uncertain) others.push({ file, name, cost });
+      break; // One changed function per module, all have the same import cost.
     }
   }
-  if (best) return best.text;
+  if (best) {
+    if (!others.length) return best.text;
+    const available = budget - Buffer.byteLength(best.text);
+    if (available <= prefix.length) return best.text;
+    const room = Math.min(190, available - (reserve?.(available) ?? 0));
+    let line = "";
+    for (const { file, name } of others.sort((a, b) => a.cost - b.cost)) {
+      if (file === best.file) continue;
+      const next = (line ? line + ", " : prefix) + name + " (" + file + ")";
+      if (Buffer.byteLength(next + "\n") <= room) line = next;
+    }
+    return best.text + (line ? line + "\n" : "");
+  }
   for (const file of deferred) {
     if (bridge) break;
     await inspectPair(file);

@@ -246,25 +246,32 @@ async function renderBrief(result: QaDraftResult, maxBytes: number, root: string
     if (Buffer.byteLength(text) + Buffer.byteLength(check) > maxBytes) return text;
     return text.replace("\n", () => "\n" + check);
   };
-  // Add at most one shared import after choosing the diff and test evidence.
+  // Add shared imports only after choosing the diff and test evidence.
   const withEntry = async (text: string, partial: boolean): Promise<string> => {
     if (!baseSha || !headSha || !compareOutcomes) return text;
     const candidates = files.filter(file => file.kind === "source" && file.status === "M" && (file.added || file.deleted));
     const size = (sha: string) => async (file: string) => Number(await blobSize(`${sha}:${file}`));
     // Compare the endpoints of the three-dot diff, even when the target has moved.
     const start = candidates.length ? await git(top, ["merge-base", baseSha, headSha]).then(s => s.trim(), () => "") : "";
-    const entry = start ? await sharedTestEntry(candidates.map(file => file.path),
-      { read: createReader(top, readBlob, start), size: size(start) }, { read: reader, size: size(headSha) }).catch(() => "") : "";
-    const insert = (body: string, extra: string): string => extra ? body.replace("\n", () => "\n" + extra) : body;
-    if (!partial && Buffer.byteLength(text + entry) <= maxBytes) return insert(text, entry);
     // Recover space from the reference caveat only when doing so buys evidence.
     const shorter = "References: matched by name in tracked files at the compared head, using bindings where available. Non-call references do not prove invocation. Indirect calls may be missed.\n";
     const compact = text.endsWith(referenceNotice + "\n") ? text.slice(0, -referenceNotice.length - 1) + shorter : text;
     const spare = maxBytes - Buffer.byteLength(compact);
+    // Optional imports must not displace existing before/after evidence.
+    let preserved: string | undefined;
+    const describe = (room: number) => partial && text.includes(partialNotice + "\n") ? outcomeContext(files, room) : "";
+    const reserve = (room: number) => {
+      preserved = describe(room);
+      return Buffer.byteLength(preserved);
+    };
+    const entry = start ? await sharedTestEntry(candidates.map(file => file.path),
+      { read: createReader(top, readBlob, start), size: size(start) }, { read: reader, size: size(headSha) }, spare, reserve).catch(() => "") : "";
+    const insert = (body: string, extra: string): string => extra ? body.replace("\n", () => "\n" + extra) : body;
+    if (!partial && Buffer.byteLength(text + entry) <= maxBytes) return insert(text, entry);
     const hint = Buffer.byteLength(entry) <= spare ? entry : "";
     if (!partial) return hint ? insert(compact, hint) : text;
     const room = spare - Buffer.byteLength(hint);
-    const context = text.includes(partialNotice + "\n") ? outcomeContext(files, room) : "";
+    const context = preserved ?? describe(room);
     if (Buffer.byteLength(text + hint + context) > maxBytes) text = compact;
     if (context) text = text.replace(partialNotice + "\n", () => partialNotice + "\n" + context);
     const covered = insert(text, hint);

@@ -27,8 +27,8 @@ asking. Respect a refusal or a request for independent review.
    base, and `--include-working-tree` only for requested uncommitted changes.
    Use base coordinates for deletions. For other lines, cite the selected head
    or the working tree when reviewing uncommitted changes.
-2. Use the numbered edits as the diff for the lines shown. Reuse exact HEAD
-   lines for citations. Skip lines already shown, even in partial files. Reuse
+2. Use the numbered edits as the diff for the lines shown. Reuse exact HEAD lines
+   for citations. Skip lines already shown, even in partial files. Reuse
    stated exports and package type unless resolution is unclear. Plan one
    bounded follow-up if needed. Group missing edits (git diff -U1 on exact
    paths), caller lines and unresolved imports in one shell command. For
@@ -41,37 +41,29 @@ asking. Respect a refusal or a request for independent review.
    An added test alone cannot establish a prior failure. For batches, compare
    first failure, retries, retained items and final user impact on both
    revisions. Distinguish public behavior from internal handling. Separate new
-   regressions. When asked to author tests, choose cases before any
-   follow-up. Use separate named tests for the intended change, each
-   preserved behavior and any new regression so a failing assertion cannot
-   skip a control. Cover two distinct unchanged boundaries when supported,
-   including valid inputs for sibling branches and fallbacks. Pair each
-   changed variant with its unaffected counterpart and assert the exact
-   unchanged result for each. A second malformed input is not a control.
-   For cross-revision tests, the same file must load on both revisions. Prefer observable
-   assertions through one shared entry over importing a new helper or
-   rebuilding a loader. Check every extra import and its direct dependencies
-   on both revisions. Before stopping, trace changed inputs through helpers
-   on both sides. For collections, compare indexed access with iteration,
-   missing elements and which duplicate survives. Test a counterexample to
-   each changed assumption. Reuse supported cases, callers and imports.
-   For matching sources, read one copy of unchanged helpers and check
-   path-specific callers separately. Select only relevant keys and branches
-   with short context. Group missing guard definitions, caller lines, test
-   assertions and imports in one bounded Git read across both sides.
-   For unresolved aliases, inspect the package imports map and mapped
-   module in the same read. Only read again for a specific unresolved risk.
-   For a working-tree review, include relevant untracked files instead of
-   relying on HEAD. Follow deeper imports only for a concrete loading or
-   behavior risk. Use available host tools. Guard any uncertain helper in
-   the same command with a Git fallback. Do not try interpreter aliases or
-   install tools. A missing import cannot prove a fix.
-   If a fix prevents an exception, assert that the affected call succeeds
-   inside the framework's no-throw or resolution check, then verify the
-   returned value or effect. Keep setup outside. For example, use
-   assert.doesNotThrow(() => { result = call(input); }) before asserting
-   result. For expected errors check the specific error or rejection. Keep a
-   separate passing control.
+   regressions. When asked to author tests, choose cases before any follow-up.
+   Trace the fix and challenge each changed assumption through callers on both
+   sides. Could a valid receiver shadow a newly called method, a shared object
+   be mutated, or a fallback drop data? For collections check iteration,
+   missing elements and duplicates. Pair each confirmed regression with its
+   own reproducer. State the trigger, old and new effects once. Group
+   equivalent changes and omit process narration. Include a distinct edge and
+   its result in the report. Prefer one shared entry. Batch unresolved
+   imports, their direct dependencies, guard and assertion lines for all cases
+   in the same bounded read across both revisions. Resolve each relative to
+   its file. Read package aliases and targets together. Reuse checked evidence
+   and identical helpers. Follow deeper imports only for a concrete loading or
+   behavior risk. Include relevant untracked files for working trees. Use
+   available tools with a Git fallback. Never install tools or guess
+   interpreter aliases. Keep tests short. Share setup and use table-driven
+   cases in separate named tests for the fix, each regression and two distinct
+   unchanged boundaries when supported. Assert exact results for valid sibling
+   branches and fallbacks. A failing assertion must not skip a control. The
+   same file must load on both revisions. A missing import cannot prove a fix.
+   For prevented exceptions, keep setup outside, check the call with
+   assert.doesNotThrow (await assert.doesNotReject for promises) or its
+   equivalent, then assert its result. For expected errors check the specific
+   error or rejection. Keep a separate passing control.
 3. Look for bugs before planning tests. Before concluding:
    - Recover missing changes under "Not fully shown" with a scoped `git diff`.
      Reading a file at HEAD cannot show removed lines.
