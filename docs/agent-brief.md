@@ -53,6 +53,17 @@ full report, for example in a read-only review session.
 | Unknowns | Runtime-selected modules, ambiguous re-exports, and changed declarations with no collected test references. |
 | Not fully shown | Every file whose diff is not shown in full, with the removed and added lines left out, and the `git diff` command that shows them. |
 
+In the source candidate, `Same source as` means two committed paths match
+each other at the start of the diff and again at the end. Read the shared
+hunks once. Check callers and resolve relative imports for each path. Two
+identical files can import different helpers with the same name.
+
+`Both (static)` can show a local helper's package alias, its mapping and a
+built-in re-export checked in both revisions. A `default` label identifies
+one branch of the imports map. Other conditions can select another file.
+When writing tests, give each supported fallback or unaffected variant its
+own test and assert its exact result on both revisions.
+
 Open questions keep observed implementation separate from expected behavior.
 For example, after a guard is removed and no test reference is collected, the
 brief asks which behavior should be preserved or intentionally changed. It does
