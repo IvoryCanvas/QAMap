@@ -97,9 +97,13 @@ test("native agent plugin manifests expose one shared QAMap skill", async () => 
   assert.match(guidance, /An added test alone cannot establish a prior failure/);
   assert.match(guidance, /read one diff and check path-specific callers separately/);
   assert.match(guidance, /Expand only for a specific gap, conflict or regression risk/);
+  const isolation = "Keep the intended change, each preserved behavior and any new regression in separate named tests.";
+  const requestedTests = skill.split("## Requested Tests")[1].split("## Other Scopes")[0];
+  assert.ok(requestedTests.replace(/\s+/g, " ").includes(isolation));
   for (const mode of ["ask", "report"]) {
     const section = buildAgentQaSection("qamap", mode);
     assert.ok(section.includes(guidance));
+    assert.ok(section.includes(isolation));
     assert.ok(section.includes(scopes));
   }
   assert.match(skill, /Reading a file at HEAD cannot show removed lines/);

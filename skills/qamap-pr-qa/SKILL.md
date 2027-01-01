@@ -112,8 +112,8 @@ the host's policy. For an execution-only request, start at step 3.
 2. Follow the repository's existing framework, test location and fixture
    conventions. Add or update the smallest set of tests that exercises the
    supported change or regression. Keep unrelated code out of the patch.
-   When comparing revisions, use separate named tests for an intended change
-   and any newly introduced regression.
+   Keep the intended change, each preserved behavior and any new regression
+   in separate named tests.
    Report a failure to load the test separately from a failed assertion.
 3. Run project tests only when the user asks for execution or has already
    authorized it for the task. Use the narrowest established repository command
