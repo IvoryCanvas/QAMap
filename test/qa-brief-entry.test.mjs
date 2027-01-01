@@ -30,6 +30,74 @@ test("a comparison favors one direct named import with only type dependencies", 
   assert.match(await sharedTestEntry(["a.mjs"], files(1), files(2)), /import \{ count \} from '\.\/a\.mjs'/);
 });
 
+test("additional direct imports fit whole names after the primary without repeating dependency reads", async () => {
+  const reads = [];
+  const files = n => {
+    const data = snapshot({
+      "start.ts": `export function startHere() { return ${n}; }`,
+      "a.ts": `import { factor } from './dep.ts'; export const count = () => factor + ${n};`,
+      "b.ts": `import { factor } from './dep.ts'; const local = () => factor - ${n}; export { local as adjust };`,
+      "dep.ts": "export const factor = 1;",
+    });
+    return { ...data, read: file => { reads.push(file); return data.read(file); } };
+  };
+  const hint = budget => sharedTestEntry(["start.ts", "a.ts", "b.ts"], files(0), files(1), budget);
+  const primary = await hint();
+  assert.deepEqual(reads, ["start.ts", "start.ts"]);
+  const first = primary + "Also on both (static, direct imports): count (a.ts)";
+  assert.equal(await hint(8000), first + ", adjust (b.ts)\n");
+  assert.equal(reads.filter(path => path === "dep.ts").length, 2);
+  assert.equal(await hint(Buffer.byteLength(first)), primary);
+  assert.equal(await hint(Buffer.byteLength(first) + 1), first + "\n");
+  const keepContext = available => {
+    assert.equal(available, 120);
+    return 90;
+  };
+  assert.equal(await sharedTestEntry(["start.ts", "a.ts"], files(0), files(1),
+    Buffer.byteLength(primary) + 120, keepContext), primary);
+});
+
+test("optional imports bound both the extra source reads and the line in a large budget", async () => {
+  const names = Array.from({ length: 20 }, (_, i) => `module${i}.ts`);
+  const reads = [];
+  const files = n => ({
+    size: async () => 100,
+    read: async file => {
+      reads.push(file);
+      return [`export const ${"x".repeat(44)} = () => ${n};`];
+    },
+  });
+  const hint = await sharedTestEntry(names, files(0), files(1), 8000);
+  const line = hint.slice(hint.indexOf("\n") + 1);
+  assert.match(line, /module1\.ts/);
+  assert.ok(Buffer.byteLength(line) <= 190);
+  assert.ok(reads.length <= 10);
+});
+
+test("additional evidence skips missing, ambiguous and unsafe modules on either side", async () => {
+  const files = (n, extra = {}) => snapshot({
+    "main.js": `export function compute() { return ${n}; }`,
+    "x.js": `import { rate } from './dep.js'; export function applyRate() { return rate * ${n}; }`,
+    "dep.js": "export const rate = 2;",
+    "../bad.js": `export const invalid = () => ${n};`,
+    ...extra,
+  });
+  const primary = await sharedTestEntry(["main.js"], files(0), files(1));
+  for (const bad of [
+    { "x.js": undefined }, { "dep.js": undefined }, { "dep.js": "export type rate = number;" },
+    { "x.js": "export function applyRate() {} export function applyRate() {}" },
+    { "x.js": "export const applyRate = () => import('external');" },
+    { "x.js": "export const added = () => 1;" },
+    { "x.js": "import { unknown } from 'node:fs'; export function applyRate() { return unknown(); }" },
+    { "x.js": "export function applyRate() {} export const x = 1; export const x = 2;" },
+    { "dep.js": "export const rate = 2; export { x as rate } from './other.js';" },
+  ]) {
+    for (const pair of [[files(0, bad), files(1)], [files(0), files(1, bad)]]) {
+      assert.equal(await sharedTestEntry(["main.js", "../bad.js", "x.js"], ...pair, 8000), primary);
+    }
+  }
+});
+
 test("inline type specifiers still need a runtime module on both revisions", async () => {
   for (const verb of ["import", "export"]) {
     const source = n => ({ "entry.ts": `${verb} { type Input } from './types.ts'; export function value() { return ${n}; }` });
