@@ -62,7 +62,10 @@ test("native agent plugin manifests expose one shared QAMap skill", async () => 
   assert.match(checks, /A missing import cannot prove a fix/);
   assert.match(checks, /Use available host tools/);
   assert.match(checks, /Guard any uncertain helper in the same command with a Git fallback/);
-  assert.match(checks, /If the brief supports the cases, callers and imports, skip extra reads/);
+  assert.match(checks, /Before stopping, trace changed inputs through helpers on both sides/);
+  assert.match(checks, /compare indexed access with iteration, missing elements and which duplicate survives/);
+  assert.match(checks, /Test a counterexample to each changed assumption/);
+  assert.match(checks, /Reuse supported cases, callers and imports/);
   assert.match(checks, /missing guard definitions, caller lines, test assertions and imports in one bounded Git read/);
   assert.match(checks, /Only read again for a specific unresolved risk/);
   assert.match(checks, /include relevant untracked files instead of relying on HEAD/);
