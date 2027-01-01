@@ -41,13 +41,19 @@ asking. Respect a refusal or a request for independent review.
    An added test alone cannot establish a prior failure. For batches, compare
    first failure, retries, retained items and final user impact on both
    revisions. Distinguish public behavior from internal handling. Separate new
-   regressions. When asked to author tests, cover the intended change and a
-   compatible case as well as any new regression.
-   For cross-revision tests, the same file must load on both revisions.
-   Prefer an observable assertion through one shared entry over importing a
-   new helper or rebuilding a loader. Check every extra import and its
-   direct dependencies on both revisions. Reuse static evidence. Batch
-   unresolved paths with the caller check in one Git read across both sides.
+   regressions. When asked to author tests, choose cases before any
+   follow-up. Use separate named tests for the intended change, each preserved
+   behavior and any new regression so a failing assertion cannot skip a
+   control. Cover two distinct unchanged boundaries when supported, such as
+   a neighboring input and an unaffected branch. For cross-revision tests,
+   the same file must load on both revisions. Prefer observable assertions
+   through one shared entry over importing a new helper or rebuilding a
+   loader. Check every extra import and its direct dependencies on both
+   revisions. If the brief supports the cases, callers and imports, skip
+   extra reads. Otherwise group missing guard definitions, caller lines,
+   test assertions and imports in one bounded Git read across both sides.
+   Search by symbol and show only matching lines with short context. Only
+   read again for a specific unresolved risk.
    For a working-tree review, include relevant untracked files instead of
    relying on HEAD. Follow deeper imports only for a concrete loading or
    behavior risk. Use available host tools. Guard any uncertain helper in
