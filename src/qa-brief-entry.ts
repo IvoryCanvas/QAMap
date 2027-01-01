@@ -84,15 +84,63 @@ function exportsOf(source: ts.SourceFile) {
   return { functions, values, names, uncertain };
 }
 
+// Describe the literal default branch only. Other runtime conditions may
+// choose a different file. Never follow a package name or invoke a loader.
+interface PackageEdge { file: string; spec: string }
+
+async function packageEvidence({ file, spec }: PackageEdge, snapshot: Snapshot): Promise<string | undefined> {
+  let dir = path.posix.dirname(file);
+  for (let depth = 0; depth < 8; depth++, dir = path.posix.dirname(dir)) {
+    const manifest = path.posix.join(dir, "package.json");
+    const size = await snapshot.size(manifest);
+    if (!Number.isFinite(size)) {
+      if (dir === ".") return;
+      continue;
+    }
+    if (size > 64 * 1024) return;
+    const imports = JSON.parse((await snapshot.read(manifest))?.join("\n") ?? "{}")?.imports;
+    if (!imports || typeof imports !== "object" || Array.isArray(imports)) return;
+    // Don't try to rank patterns, resolve nested conditions or fall through
+    // to a parent package if this scope has no usable mapping.
+    const keys = Object.keys(imports).filter(k => k === spec || (k.includes("*") && spec.startsWith(k.split("*")[0])));
+    if (keys.length !== 1) return;
+    const key = keys[0];
+    if (key !== spec && !/^#[\w-]+\/\*$/.test(key)) return;
+    const value = imports[key];
+    const pattern = typeof value === "string" ? value : value?.default;
+    if (typeof pattern !== "string" || !pattern.startsWith("./") || pattern.includes("*") !== (key !== spec)) return;
+    const relative = pattern.replace("*", spec.slice(key.length - 1)).slice(2);
+    if (!sourcePath.test(relative) || relative.split("/").some(p => !p || p === "." || p === ".." || p === "node_modules")) return;
+    const target = path.posix.join(dir, relative);
+    const source = await readSource(target, snapshot);
+    if (source?.statements.length !== 1) return;
+    const statement = source.statements[0];
+    if (!ts.isExportDeclaration(statement) || statement.isTypeOnly || !statement.moduleSpecifier
+      || !ts.isStringLiteral(statement.moduleSpecifier)) return;
+    const builtin = statement.moduleSpecifier.text;
+    if (!builtin.startsWith("node:") || !isBuiltin(builtin)) return;
+    const condition = typeof value === "string" ? "" : " default";
+    const evidence = `Both (static): ${file} imports ${spec} via ${manifest}${condition} -> ${target} -> ${builtin}\n`;
+    return Buffer.byteLength(evidence) <= 512 ? evidence : undefined;
+  }
+}
+
 // Read only pinned blobs. A direct path is evidence for a test author, not a
 // guarantee about the loader, transitive dependencies or behavior at runtime.
 function inspector(snapshot: Snapshot) {
   const dependencies = new Map<string, Set<string> | undefined>();
-  return async (file: string) => {
+  const aliases = new Map<string, PackageEdge>();
+  return async (file: string, defer?: Set<string>) => {
     const source = await readSource(file, snapshot);
     if (!source) return;
     const exports = exportsOf(source);
-    if (!exports.functions.size) return;
+    if (!exports.functions.size) {
+      if (!exports.values.has("default")) return;
+      if (defer) {
+        defer.add(file);
+        return;
+      }
+    }
     const imports = new Map<string, Set<string>>();
     for (const statement of source.statements) {
       if (ts.isImportEqualsDeclaration(statement)) return;
@@ -130,24 +178,45 @@ function inspector(snapshot: Snapshot) {
         if (dependencies.size >= 32) return;
         const dependency = await readSource(target, snapshot);
         dependencies.set(target, dependency && exportsOf(dependency).values);
+        for (const item of dependency?.statements ?? []) {
+          if (ts.isImportDeclaration(item) && !item.importClause?.isTypeOnly && ts.isStringLiteral(item.moduleSpecifier)
+            && /^#[\w-]{1,64}\/[\w-]{1,64}$/.test(item.moduleSpecifier.text)) {
+            aliases.set(target, { file: target, spec: item.moduleSpecifier.text });
+            break;
+          }
+        }
       }
       const values = dependencies.get(target);
       for (const name of required) if (!values?.has(name)) return;
     }
-    return { ...exports, imports: imports.size };
+    const edge = [...imports.keys()].map(key => aliases.get(key)).find(Boolean);
+    return { ...exports, imports: imports.size, edge };
   };
 }
 
 export async function sharedTestEntry(files: string[], base: Snapshot, head: Snapshot): Promise<string> {
   let best: { cost: number; text: string } | undefined;
+  let bridge: PackageEdge | undefined;
   const inspectHead = inspector(head), inspectBase = inspector(base);
+  // Alias evidence must not exhaust the bounded dependency cache before
+  // higher-priority, shared named test entries have been considered.
+  const deferred = new Set<string>();
+  const inspectPair = async (file: string, defer?: Set<string>) => {
+    const after = await inspectHead(file, defer).catch(() => undefined);
+    if (!after) return;
+    const before = await inspectBase(file, defer).catch(() => undefined);
+    if (!before) return;
+    if (!bridge && after.edge && after.edge.file === before.edge?.file && after.edge.spec === before.edge.spec) {
+      bridge = after.edge;
+    }
+    return { before, after };
+  };
   const candidates = files.filter(file => sourcePath.test(file) && !file.startsWith("../")
     && path.posix.normalize(file) === file && !path.posix.isAbsolute(file));
   for (const file of candidates.slice(0, 24)) {
-    const after = await inspectHead(file).catch(() => undefined);
-    if (!after) continue;
-    const before = await inspectBase(file).catch(() => undefined);
-    if (!before) continue;
+    const pair = await inspectPair(file, deferred);
+    if (!pair) continue;
+    const { before, after } = pair;
     for (const [name, declaration] of after.functions) {
       const original = before.functions.get(name);
       if (!original || original === declaration) continue;
@@ -165,5 +234,13 @@ export async function sharedTestEntry(files: string[], base: Snapshot, head: Sna
       if (!cost) return best.text;
     }
   }
-  return best?.text ?? "";
+  if (best) return best.text;
+  for (const file of deferred) {
+    if (bridge) break;
+    await inspectPair(file);
+  }
+  if (!bridge) return "";
+  const edge = bridge;
+  const [a, b] = await Promise.all([base, head].map(snapshot => packageEvidence(edge, snapshot).catch(() => undefined)));
+  return a && a === b ? a : "";
 }

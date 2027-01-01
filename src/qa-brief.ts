@@ -256,12 +256,13 @@ async function renderBrief(result: QaDraftResult, maxBytes: number, root: string
     const entry = start ? await sharedTestEntry(candidates.map(file => file.path),
       { read: createReader(top, readBlob, start), size: size(start) }, { read: reader, size: size(headSha) }).catch(() => "") : "";
     const insert = (body: string, extra: string): string => extra ? body.replace("\n", () => "\n" + extra) : body;
-    if (!partial) return Buffer.byteLength(text + entry) <= maxBytes ? insert(text, entry) : text;
+    if (!partial && Buffer.byteLength(text + entry) <= maxBytes) return insert(text, entry);
     // Recover space from the reference caveat only when doing so buys evidence.
     const shorter = "References: matched by name in tracked files at the compared head, using bindings where available. Non-call references do not prove invocation. Indirect calls may be missed.\n";
     const compact = text.endsWith(referenceNotice + "\n") ? text.slice(0, -referenceNotice.length - 1) + shorter : text;
     const spare = maxBytes - Buffer.byteLength(compact);
     const hint = Buffer.byteLength(entry) <= spare ? entry : "";
+    if (!partial) return hint ? insert(compact, hint) : text;
     const room = spare - Buffer.byteLength(hint);
     const context = text.includes(partialNotice + "\n") ? outcomeContext(files, room) : "";
     if (Buffer.byteLength(text + hint + context) > maxBytes) text = compact;
@@ -2672,8 +2673,24 @@ function renderChanges(files: DiffFile[], usages: Map<string, SymbolUsage[]>, le
   const stubSizes = stubs.map((stub) => Buffer.byteLength(stub.join("\n")) + 1);
   // Room kept for the stubs of every later file, so an early large file cannot leave them unnamed.
   let reserved = Number.isFinite(budget) ? stubSizes.reduce((total, size) => total + size, 0) : 0;
+  // The same committed blob pair can have different consumers, test references
+  // and even different diff attributes. Share only identical, fully shown hunks.
+  const shownPairs = new Map<string, { path: string; hunks: string }>();
   for (const group of grouped) {
-    const size = Buffer.byteLength(group.lines.join("\n")) + 1;
+    const index = group.members[0];
+    const file = files[index], block = rendered[index];
+    const pair = group.members.length === 1 && file.kind === "source" && block.allEdits ? file.blobPair : undefined;
+    const hunks = pair && block.hunks ? block.hunks.lines.join("\n") : "";
+    const previous = pair && shownPairs.get(pair);
+    let rows = group.lines;
+    if (previous && block.hunks && hunks && hunks === previous.hunks) {
+      const note = `  Same source as ${safeText(previous.path)} at base and at head. Check imports and callers per path.`;
+      if (Buffer.byteLength(note) < Buffer.byteLength(hunks)) {
+        rows = group.lines.slice();
+        rows.splice(block.hunks.start, block.hunks.lines.length, note);
+      }
+    }
+    const size = Buffer.byteLength(rows.join("\n")) + 1;
     reserved -= Number.isFinite(budget) ? group.members.reduce((total, index) => total + stubSizes[index], 0) : 0;
     if (used + size + reserved > budget) {
       for (const index of group.members) {
@@ -2682,7 +2699,8 @@ function renderChanges(files: DiffFile[], usages: Map<string, SymbolUsage[]>, le
       }
       continue;
     }
-    lines.push(...group.lines);
+    if (pair && hunks && !previous) shownPairs.set(pair, { path: file.path, hunks });
+    lines.push(...rows);
     used += size;
     for (const index of group.members) {
       const hidden = rendered[index].hidden;
@@ -2809,7 +2827,7 @@ function missingTestRanges(file: DiffFile, shown: Set<number>, hidden: Hidden): 
   return ranges.map(([start, end]) => start === end ? String(start) : `${start}-${end}`).join(",");
 }
 
-function renderFile(file: DiffFile, usages: SymbolUsage[], level: Level, listedCommits: Set<string> = new Set(), changed: Map<string, Set<number>> = new Map()): { lines: string[]; hidden?: Hidden; allEdits?: boolean; completeHead?: number } {
+function renderFile(file: DiffFile, usages: SymbolUsage[], level: Level, listedCommits: Set<string> = new Set(), changed: Map<string, Set<number>> = new Map()): { lines: string[]; hidden?: Hidden; allEdits?: boolean; completeHead?: number; hunks?: { start: number; lines: string[] } } {
   const status = file.status.startsWith("A?") ? "untracked" : file.status.startsWith("A") ? "added" : file.status.startsWith("D") ? "deleted"
     : file.status.startsWith("R") ? `renamed from ${file.previousPath}` : "modified";
   const lines = [`### ${safeText(file.path)} (${status === "modified" || status === "added" || status === "deleted" || status === "untracked" ? status : safeText(status)}, +${file.added} -${file.deleted}${file.kind === "source" ? "" : `, ${file.kind}`})`];
@@ -2821,6 +2839,7 @@ function renderFile(file: DiffFile, usages: SymbolUsage[], level: Level, listedC
   let hidden: Hidden | undefined;
   let allEdits = false;
   let completeHead: number | undefined;
+  let hunks: { start: number; lines: string[] } | undefined;
   let shownHead = new Set<number>();
   if (listOnly) {
     if (file.added || file.deleted) hidden = { removed: file.deleted, added: file.added };
@@ -2837,6 +2856,7 @@ function renderFile(file: DiffFile, usages: SymbolUsage[], level: Level, listedC
         lines.push(`  Read omitted context with: git show --no-ext-diff --no-textconv '${refPath}' | sed -n '${ranges.map(([start, end]) => `${start},${end}p`).join(";")}'`);
       }
     }
+    if (file.blobPair && file.kind === "source") hunks = { start: lines.length, lines: rendered.lines };
     lines.push(...rendered.lines);
     if (file.compactFixture) lines.push("  Unchanged fixture rows outside the displayed hunks omitted.");
     allEdits = !rendered.hidden && matchesChangeCounts(file, rendered.added, rendered.removed);
@@ -2917,7 +2937,7 @@ function renderFile(file: DiffFile, usages: SymbolUsage[], level: Level, listedC
     }
     if (related.tests.length > Math.max(1, Math.floor(level.tests / 2))) lines.push(`    ... ${related.tests.length - Math.max(1, Math.floor(level.tests / 2))} more tests: ${summarizeFiles(related.tests.map((test) => test.file))}`);
   }
-  return { lines: lines.map(safeText), allEdits, completeHead, ...(hidden ? { hidden } : {}) };
+  return { lines: lines.map(safeText), allEdits, completeHead, hunks, ...(hidden ? { hidden } : {}) };
 }
 
 // Detail limits retain all collected coordinates normally. When even those

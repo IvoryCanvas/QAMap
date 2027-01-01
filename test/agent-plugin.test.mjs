@@ -55,6 +55,10 @@ test("native agent plugin manifests expose one shared QAMap skill", async () => 
   const checks = guidance.split(authoring + " ")[1];
   assert.match(checks, /separate named tests for the intended change, each preserved behavior and any new regression/);
   assert.match(checks, /two distinct unchanged boundaries when supported/);
+  assert.match(checks, /valid inputs for sibling branches and fallbacks/);
+  assert.match(checks, /assert the exact unchanged result for each/);
+  assert.match(checks, /read one copy of unchanged helpers/);
+  assert.match(checks, /package imports map and mapped module in the same read/);
   assert.match(checks, /a failing assertion cannot skip a control/);
   assert.match(checks, /the same file must load on both revisions/);
   assert.match(checks, /one shared entry over importing a new helper or rebuilding a loader/);
@@ -101,12 +105,15 @@ test("native agent plugin manifests expose one shared QAMap skill", async () => 
   assert.match(guidance, /read one diff and check path-specific callers separately/);
   assert.match(guidance, /Expand only for a specific gap, conflict or regression risk/);
   const isolation = "Keep the intended change, each preserved behavior and any new regression in separate named tests.";
+  const relativeImports = "Check each import relative to its own file. Reuse a helper body only after confirming identical contents.";
   const requestedTests = skill.split("## Requested Tests")[1].split("## Other Scopes")[0];
   assert.ok(requestedTests.replace(/\s+/g, " ").includes(isolation));
+  assert.ok(requestedTests.replace(/\s+/g, " ").includes(relativeImports));
   for (const mode of ["ask", "report"]) {
     const section = buildAgentQaSection("qamap", mode);
     assert.ok(section.includes(guidance));
     assert.ok(section.includes(isolation));
+    assert.ok(section.includes(relativeImports));
     assert.ok(section.includes(scopes));
   }
   assert.match(skill, /Reading a file at HEAD cannot show removed lines/);
