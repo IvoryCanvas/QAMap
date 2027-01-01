@@ -231,6 +231,21 @@ test("package import evidence checks the local bridge and its default mapping on
   }
 });
 
+test("an oversized package hint never falls through to an outer package", async () => {
+  const dir = "a".repeat(120);
+  const files = (n, name) => snapshot({
+    [`${dir}/start.js`]: `import check from './check.js'; export default () => check(${n});`,
+    [`${dir}/check.js`]: "import * as p from '#port/check'; export default v => p.ok(v);",
+    [`${dir}/package.json`]: JSON.stringify({ imports: { "#port/check": `./${name}.js` } }),
+    [`${dir}/${name}.js`]: "export { ok } from 'node:assert';",
+    "package.json": JSON.stringify({ imports: { "#port/check": "./outer.js" } }),
+    "outer.js": "export { ok } from 'node:assert/strict';",
+  });
+  const hint = name => sharedTestEntry([`${dir}/start.js`], files(1, name), files(2, name));
+  assert.match(await hint("inner"), /inner\.js -> node:assert\n$/);
+  assert.equal(await hint("b".repeat(120)), "");
+});
+
 test("default-only modules do not consume the named test entry dependency budget", async () => {
   const names = Array.from({ length: 4 }, (_, i) => `group${i}.js`);
   const files = n => {

@@ -121,7 +121,7 @@ async function packageEvidence({ file, spec }: PackageEdge, snapshot: Snapshot):
     if (!builtin.startsWith("node:") || !isBuiltin(builtin)) return;
     const condition = typeof value === "string" ? "" : " default";
     const evidence = `Both (static): ${file} imports ${spec} via ${manifest}${condition} -> ${target} -> ${builtin}\n`;
-    if (Buffer.byteLength(evidence) <= 512) return evidence;
+    return Buffer.byteLength(evidence) <= 512 ? evidence : undefined;
   }
 }
 
