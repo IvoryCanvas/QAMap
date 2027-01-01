@@ -45,17 +45,22 @@ asking. Respect a refusal or a request for independent review.
    follow-up. Use separate named tests for the intended change, each
    preserved behavior and any new regression so a failing assertion cannot
    skip a control. Cover two distinct unchanged boundaries when supported,
-   such as a neighboring input and an unaffected branch. For cross-revision
-   tests, the same file must load on both revisions. Prefer observable
+   including valid inputs for sibling branches and fallbacks. Pair each
+   changed variant with its unaffected counterpart and assert the exact
+   unchanged result for each. A second malformed input is not a control.
+   For cross-revision tests, the same file must load on both revisions. Prefer observable
    assertions through one shared entry over importing a new helper or
    rebuilding a loader. Check every extra import and its direct dependencies
    on both revisions. Before stopping, trace changed inputs through helpers
    on both sides. For collections, compare indexed access with iteration,
    missing elements and which duplicate survives. Test a counterexample to
    each changed assumption. Reuse supported cases, callers and imports.
-   Group missing guard definitions, caller lines, test assertions and
-   imports in one bounded Git read across both sides. Only read again for a
-   specific unresolved risk.
+   For matching sources, read one copy of unchanged helpers and check
+   path-specific callers separately. Select only relevant keys and branches
+   with short context. Group missing guard definitions, caller lines, test
+   assertions and imports in one bounded Git read across both sides.
+   For unresolved aliases, inspect the package imports map and mapped
+   module in the same read. Only read again for a specific unresolved risk.
    For a working-tree review, include relevant untracked files instead of
    relying on HEAD. Follow deeper imports only for a concrete loading or
    behavior risk. Use available host tools. Guard any uncertain helper in
@@ -116,6 +121,8 @@ the host's policy. For an execution-only request, start at step 3.
    supported change or regression. Keep unrelated code out of the patch.
    Keep the intended change, each preserved behavior and any new regression
    in separate named tests.
+   Check each import relative to its own file. Reuse a helper body only after
+   confirming identical contents.
    Report a failure to load the test separately from a failed assertion.
 3. Run project tests only when the user asks for execution or has already
    authorized it for the task. Use the narrowest established repository command

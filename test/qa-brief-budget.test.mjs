@@ -593,3 +593,26 @@ test("outcome coverage asks for each before/after result without asserting a bug
   assert.ok(Buffer.byteLength(tight) <= 4000);
   assert.match(tight, /\+2\|export function net/);
 });
+
+test("a full brief shares only matching committed hunks and keeps both caller paths", async () => {
+  const code = n => [
+    "export function compute(value) {",
+    "  const scaled = value * 2;",
+    "  const rounded = Math.round(scaled);",
+    "  const sign = Math.sign(value);",
+    `  return sign * Math.max(${n}, Math.abs(rounded));`,
+    "}", "",
+  ].join("\n");
+  const pair = n => ({ "a/calc.js": code(n), "b/calc.js": code(n) });
+  const base = { ...pair(1), "c/calc.js": code(3) };
+  for (const dir of ["a", "b"]) {
+    base[`${dir}/view.js`] = "import { compute } from './calc.js';\nexport const display = n => compute(n);\n";
+  }
+  const head = { ...pair(2), "c/calc.js": code(2) };
+  const committed = await (await fixture(base, head))();
+  assert.match(committed, /### b\/calc.js[^\n]*\n  Same source as a\/calc.js at base and at head/);
+  assert.equal(committed.match(/Same source as/g)?.length, 1);
+  assert.equal(committed.match(/\+5\|  return sign/g)?.length, 2);
+  for (const dir of ["a", "b"]) assert.ok(committed.includes(dir + "/view.js:2"));
+  assert.doesNotMatch(await (await fixture(base, head, { untracked: true }))(), /Same source as/);
+});

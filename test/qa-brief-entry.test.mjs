@@ -196,3 +196,57 @@ test("a helper removed only on the target branch is still present at the start o
   assert.match(brief, /Base \+ head .*import \{ amount \}/);
   assert.doesNotMatch(brief, /Head only: scale/);
 });
+
+test("package import evidence checks the local bridge and its default mapping on both sides", async () => {
+  const route = { browser: "./port/*.web.js", default: "./port/*.js" };
+  const map = (imports = { "#port/*": route }) => JSON.stringify({ imports, scripts: { prepare: "not evidence" } });
+  const files = (n, extra = {}) => snapshot({
+    "src/start.js": `import check from './check.js'; function run() { return check(${n}); } export default run;`,
+    "src/check.js": "import * as p from '#port/check'; export default v => p.ok(v);",
+    "package.json": map(),
+    "port/check.js": "export { ok } from 'node:assert';",
+    ...extra,
+  });
+  const hint = (a, b) => sharedTestEntry(["src/start.js"], a, b);
+  const text = await hint(files(1), files(2));
+  assert.match(text, /src\/check.js.*#port\/check.*package.json.*default.*port\/check.js.*node:assert/);
+  assert.doesNotMatch(text, /not evidence|web.js/);
+  const prefix = "#" + "a".repeat(128);
+  const oversized = {
+    "package.json": map({ [prefix + "/*"]: route }),
+    "src/check.js": `import * as p from '${prefix}/check'; export default v => p.ok(v);`,
+  };
+  assert.equal(await hint(files(1, oversized), files(2, oversized)), "");
+  for (const extra of [
+    { "package.json": map({ "#port/*": { browser: "./port/*.js" } }) },
+    { "package.json": map({ "#port/*": route, "#port/check": null }) },
+    { "package.json": map({ "#port/*": "./../port/*.js" }) },
+    { "package.json": map({ "#port/*": "./port/*\nforged.js" }) },
+    { "src/package.json": "{}" }, { "src/package.json": "{" },
+    { "port/check.js": undefined }, { "port/check.js": "export * from 'external';" },
+    { "src/check.js": "export default v => v;" },
+  ]) {
+    assert.equal(await hint(files(1, extra), files(2)), "");
+    assert.equal(await hint(files(1), files(2, extra)), "");
+  }
+});
+
+test("default-only modules do not consume the named test entry dependency budget", async () => {
+  const names = Array.from({ length: 4 }, (_, i) => `group${i}.js`);
+  const files = n => {
+    const data = {
+      "last.js": `import { factor } from './value.js'; export const adjust = v => v * factor + ${n};`,
+      "value.js": "export const factor = 2;",
+    };
+    for (const file of names) {
+      const imports = Array.from({ length: 8 }, (_, i) => {
+        const path = file + i + ".js";
+        data[path] = "export default 1;";
+        return `import value${i} from './${path}';`;
+      });
+      data[file] = [...imports, `export default ${n};`].join("\n");
+    }
+    return snapshot(data);
+  };
+  assert.match(await sharedTestEntry([...names, "last.js"], files(1), files(2)), /import \{ adjust \}/);
+});
