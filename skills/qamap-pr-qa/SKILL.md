@@ -41,13 +41,21 @@ asking. Respect a refusal or a request for independent review.
    An added test alone cannot establish a prior failure. For batches, compare
    first failure, retries, retained items and final user impact on both
    revisions. Distinguish public behavior from internal handling. Separate new
-   regressions. When asked to author tests, cover the intended change and a
-   compatible case as well as any new regression.
-   For cross-revision tests, the same file must load on both revisions.
-   Prefer an observable assertion through one shared entry over importing a
-   new helper or rebuilding a loader. Check every extra import and its
-   direct dependencies on both revisions. Reuse static evidence. Batch
-   unresolved paths with the caller check in one Git read across both sides.
+   regressions. When asked to author tests, choose cases before any
+   follow-up. Use separate named tests for the intended change, each
+   preserved behavior and any new regression so a failing assertion cannot
+   skip a control. Cover two distinct unchanged boundaries when supported,
+   such as a neighboring input and an unaffected branch. For cross-revision
+   tests, the same file must load on both revisions. Prefer observable
+   assertions through one shared entry over importing a new helper or
+   rebuilding a loader. Check every extra import and its direct dependencies
+   on both revisions. Before stopping, trace changed inputs through helpers
+   on both sides. For collections, compare indexed access with iteration,
+   missing elements and which duplicate survives. Test a counterexample to
+   each changed assumption. Reuse supported cases, callers and imports.
+   Group missing guard definitions, caller lines, test assertions and
+   imports in one bounded Git read across both sides. Only read again for a
+   specific unresolved risk.
    For a working-tree review, include relevant untracked files instead of
    relying on HEAD. Follow deeper imports only for a concrete loading or
    behavior risk. Use available host tools. Guard any uncertain helper in
@@ -106,8 +114,8 @@ the host's policy. For an execution-only request, start at step 3.
 2. Follow the repository's existing framework, test location and fixture
    conventions. Add or update the smallest set of tests that exercises the
    supported change or regression. Keep unrelated code out of the patch.
-   When comparing revisions, use separate named tests for an intended change
-   and any newly introduced regression.
+   Keep the intended change, each preserved behavior and any new regression
+   in separate named tests.
    Report a failure to load the test separately from a failed assertion.
 3. Run project tests only when the user asks for execution or has already
    authorized it for the task. Use the narrowest established repository command

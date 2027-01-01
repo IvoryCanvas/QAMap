@@ -50,16 +50,24 @@ test("native agent plugin manifests expose one shared QAMap skill", async () => 
   const claudeSkill = await readFile(path.join(repositoryRoot, "plugins/claude/skills/qamap-pr-qa/SKILL.md"), "utf8");
   const readStep = text => text.split("\n2. ")[1].split("\n3. ")[0].replace(/\s+/g, " ").trim();
   const guidance = readStep(skill);
-  const authoring = "When asked to author tests, cover the intended change and a compatible case as well as any new regression.";
+  const authoring = "When asked to author tests, choose cases before any follow-up.";
   assert.ok(guidance.includes(authoring));
   const checks = guidance.split(authoring + " ")[1];
-  assert.match(checks, /^For cross-revision tests, the same file must load on both revisions/);
+  assert.match(checks, /separate named tests for the intended change, each preserved behavior and any new regression/);
+  assert.match(checks, /two distinct unchanged boundaries when supported/);
+  assert.match(checks, /a failing assertion cannot skip a control/);
+  assert.match(checks, /the same file must load on both revisions/);
   assert.match(checks, /one shared entry over importing a new helper or rebuilding a loader/);
   assert.match(checks, /Check every extra import and its direct dependencies on both revisions/);
   assert.match(checks, /A missing import cannot prove a fix/);
   assert.match(checks, /Use available host tools/);
   assert.match(checks, /Guard any uncertain helper in the same command with a Git fallback/);
-  assert.match(checks, /Batch unresolved paths with the caller check in one Git read across both sides/);
+  assert.match(checks, /Before stopping, trace changed inputs through helpers on both sides/);
+  assert.match(checks, /compare indexed access with iteration, missing elements and which duplicate survives/);
+  assert.match(checks, /Test a counterexample to each changed assumption/);
+  assert.match(checks, /Reuse supported cases, callers and imports/);
+  assert.match(checks, /missing guard definitions, caller lines, test assertions and imports in one bounded Git read/);
+  assert.match(checks, /Only read again for a specific unresolved risk/);
   assert.match(checks, /include relevant untracked files instead of relying on HEAD/);
   assert.match(checks, /Do not try interpreter aliases or install tools/);
   assert.match(checks, /Follow deeper imports only for a concrete loading or behavior risk/);
@@ -92,9 +100,13 @@ test("native agent plugin manifests expose one shared QAMap skill", async () => 
   assert.match(guidance, /An added test alone cannot establish a prior failure/);
   assert.match(guidance, /read one diff and check path-specific callers separately/);
   assert.match(guidance, /Expand only for a specific gap, conflict or regression risk/);
+  const isolation = "Keep the intended change, each preserved behavior and any new regression in separate named tests.";
+  const requestedTests = skill.split("## Requested Tests")[1].split("## Other Scopes")[0];
+  assert.ok(requestedTests.replace(/\s+/g, " ").includes(isolation));
   for (const mode of ["ask", "report"]) {
     const section = buildAgentQaSection("qamap", mode);
     assert.ok(section.includes(guidance));
+    assert.ok(section.includes(isolation));
     assert.ok(section.includes(scopes));
   }
   assert.match(skill, /Reading a file at HEAD cannot show removed lines/);
